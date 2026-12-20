@@ -1,0 +1,15 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    environment:
+      MUSIC_CACHE_DIR: /data/cache
+      ASSISTANT_SESSION_FILE: /data/session/session.json
+    volumes:
+      - music-cache:/data/cache
+      - music-session:/data/session
+    restart: unless-stopped
+
+volumes:
+  music-cache:
+  music-session:

@@ -1,0 +1,103 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLoadModeWebhookAliasAndURL(t *testing.T) {
+	t.Setenv("MODE", "")
+	t.Setenv("APP_MODE", "webhook")
+	t.Setenv("APP_URL", "https://bot.example.com/")
+	t.Setenv("WEBHOOK_URL", "")
+	t.Setenv("PORT", "8443")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mode != "webhook" {
+		t.Errorf("Mode = %q, want webhook (via APP_MODE alias)", cfg.Mode)
+	}
+	if cfg.AppURL != "https://bot.example.com" {
+		t.Errorf("AppURL = %q, want trimmed trailing slash", cfg.AppURL)
+	}
+	if cfg.Port != 8443 {
+		t.Errorf("Port = %d, want 8443", cfg.Port)
+	}
+}
+
+func TestLoadModePrecedenceAndDefaults(t *testing.T) {
+	t.Setenv("MODE", "polling")
+	t.Setenv("APP_MODE", "webhook")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Mode != "polling" {
+		t.Errorf("Mode = %q, want polling (MODE precedence over APP_MODE)", cfg.Mode)
+	}
+}
+
+func TestLoadWebhookRequiresHTTPSAppURL(t *testing.T) {
+	t.Setenv("MODE", "webhook")
+	t.Setenv("APP_MODE", "")
+	t.Setenv("APP_URL", "")
+	t.Setenv("WEBHOOK_URL", "")
+	if _, err := Load(); err == nil {
+		t.Error("expected error when APP_URL missing in webhook mode")
+	}
+	t.Setenv("APP_URL", "http://bot.example.com")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for non-HTTPS APP_URL")
+	}
+	t.Setenv("MODE", "bogus")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for invalid MODE")
+	}
+}
+
+func TestGenerateWebhookSecret(t *testing.T) {
+	a, err := GenerateWebhookSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := GenerateWebhookSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a) != 64 || len(b) != 64 {
+		t.Errorf("secret lengths = %d/%d, want 64 hex chars", len(a), len(b))
+	}
+	if a == b {
+		t.Error("two generated secrets must differ")
+	}
+	for _, r := range a {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			t.Errorf("secret contains non-hex char %q", r)
+			break
+		}
+	}
+}
+
+func TestFirstExecutable(t *testing.T) {
+	dir := t.TempDir()
+	nonexec := filepath.Join(dir, "tool-noexec")
+	if err := os.WriteFile(nonexec, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exec := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(exec, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := firstExecutable(nonexec); got != "" {
+		t.Errorf("firstExecutable(non-exec) = %q, want empty", got)
+	}
+	if got := firstExecutable(nonexec, exec); got != exec {
+		t.Errorf("firstExecutable = %q, want %q", got, exec)
+	}
+	if got := firstExecutable(filepath.Join(dir, "missing"), exec); got != exec {
+		t.Errorf("firstExecutable with missing first = %q, want %q", got, exec)
+	}
+}

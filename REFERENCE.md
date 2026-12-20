@@ -1,0 +1,139 @@
+# MusicBot — Referência operacional
+
+Guia rápido de configuração, comandos, fluxos internos e diagnóstico. Para a visão geral e instalação, veja o [README.md](README.md).
+
+## 1. Modos de operação
+
+São dois eixos independentes:
+
+| Eixo | Valores | Significado |
+|---|---|---|
+| `MODE` | `polling` (padrão), `webhook` | Como os updates do Telegram chegam (alias: `APP_MODE`) |
+| `ASSISTANT_MODE` | `gotd` (padrão se houver credenciais), `rtmp`, `dryrun` | Como o áudio chega ao voice chat |
+
+Combinações válidas:
+
+- `MODE=polling` + `ASSISTANT_MODE=gotd` → bot local com long polling e VC interativa via WebRTC. **É o modo de desenvolvimento/teste.**
+- `MODE=webhook` + `ASSISTANT_MODE=gotd` → produção com push de updates e VC interativa.
+- `ASSISTANT_MODE=rtmp` → publica via chave de transmissão (vídeo+AAC); todo mundo só ouve. Exige assistente admin com permissão de gerenciar chamadas.
+- `ASSISTANT_MODE=dryrun` → fila/download/painel funcionam, nenhum áudio real sai (sem credenciais do assistente).
+
+## 2. Variáveis de ambiente
+
+| Variável | Padrão | Obrigatória | Descrição |
+|---|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | — | sempre | Token do bot (@BotFather) |
+| `TYPETUBE_API_KEY` | — | sempre | Chave gratuita via [@TypeTubeBot](https://t.me/TypeTubeBot) |
+| `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS) ou `rpc` (TCP persistente da TypeTube) |
+| `TYPETUBE_TIMEOUT_MS` | `30000` | não | Timeout das chamadas TypeTube |
+| `MODE` / `APP_MODE` | `polling` | não | `polling` ou `webhook` (`MODE` tem precedência) |
+| `APP_URL` (alias `WEBHOOK_URL`) | — | no webhook | URL pública HTTPS; endpoint vira `APP_URL/telegram/webhook` |
+| `PORT` | `8000` | no webhook | Porta interna do servidor webhook (atrás de proxy/túnel) |
+| `ASSISTANT_MODE` | auto | não | `gotd`, `rtmp` ou `dryrun` |
+| `TELEGRAM_APP_ID` (alias `APP_ID`) | — | gotd/rtmp | `api_id` do my.telegram.org |
+| `TELEGRAM_APP_HASH` (alias `APP_HASH`) | — | gotd/rtmp | `api_hash` correspondente |
+| `TELEGRAM_ASSISTANT_PHONE` (alias `ASSISTANT_PHONE`) | — (pergunta no terminal) | gotd/rtmp (1º login) | Número da conta assistente, formato internacional |
+| `ASSISTANT_SESSION_FILE` | `data/session.json` | não | Sessão MTProto persistida — **tratar como senha** |
+| `MUSIC_CACHE_DIR` | `data/cache` | não | Áudios baixados + thumbs (`thumbs/`) |
+| `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | não | Caminhos das ferramentas; sem env explícito, `third_party/ffmpeg/` tem preferência sobre o `PATH` |
+| `OPUS_BITRATE` | `192k` | não | Bitrate do transcode Opus (WebRTC) quando não há stream-copy |
+| `DOWNLOAD_WORKERS` | `6` | não | Requests Range paralelos no download (chunks de 1 MiB) |
+
+O `.env.example` é o template — copie para `.env` e preencha. Valores no ambiente do processo têm precedência sobre o `.env`.
+
+## 3. Comandos e botões
+
+| Comando | Permissão | Efeito |
+|---|---|---|
+| `/play <busca\|URL>` (`/p`) | membros | Resolve, baixa e toca/enfileira. Aceita links `youtube.com/watch`, `youtu.be`, `shorts`, `music.youtube.com` e playlists (até 25 faixas, primeira página) |
+| `/queue`, `/fila` | membros | Painel na visão de fila |
+| `/now`, `/agora` | membros | Reabre/atualiza o painel |
+| `/skip` | admins | Pula a faixa (e já começa a próxima tocando, mesmo se estava pausado) |
+| `/pause`, `/resume` | admins | Pausa/continua; `/resume` também religa o worker após falha de join |
+| `/stop` | admins | Para, limpa a fila e sai da call |
+| `/seek <segundos>` | admins | Salta ±segundos (negativo volta) |
+| `/start`, `/help` | todos | Ajuda |
+
+Botões do painel (só ícones, validados como admin no clique; callbacks `mb:<geração>:<ação>`):
+
+```text
+[⏪] [⏸/▶] [⏩] [⏭]     seek -30s · pausa/continua · seek +30s · pular
+[📃] [🔁]  [⏹]          fila · loop · parar
+```
+
+Comportamentos de UX importantes:
+
+- O painel com thumb **só aparece quando a música começa a tocar** (`🎵 Tocando agora` foi removido — o caption começa no título clicável para a fonte).
+- Pedido com algo já tocando **não cria player novo**: o status vira `🎵 “<nome>” foi adicionada à fila (posição N)` (playlist: `(+N músicas)`) e fica visível; só o `/play` é apagado (se o bot tiver permissão).
+- O painel é **reutilizado** entre sessões do worker — só é recriado se o Telegram disser que a mensagem sumiu. Progresso atualiza a cada ~5s, respeitando flood control (`retry after`).
+
+## 4. Fluxo de áudio (WebRTC)
+
+```text
+/play
+  → status "🔍 Searching... Converting..."
+  → TypeTube resolve (metadados: título, artista, thumb, link, stream)
+  → worker: baixa completo (.part → valida ffprobe → cache/<chave>.webm|.m4a|...)
+  → produtor ffmpeg sobe JÁ durante o join (frames bufferizam no canal)
+  → join WebRTC (até 4 tentativas de 12s, Leave entre elas)
+  → sender: 1 pacote Opus RTP a cada 20ms (seq/timestamp contínuos na sessão;
+     silêncio em pause/buffering/transição)
+  → fila vazia: keep-alive de 10 min na call (acorda no próximo /play;
+     /stop ou timeout sai da call)
+```
+
+- **Seleção de stream:** maior bitrate disponível, Opus primeiro (stream-copy sem perda quando já é Opus 48 kHz estéreo).
+- **Transcode (quando necessário):** Opus 48 kHz estéreo, `OPUS_BITRATE` (192k), `-application audio -compression_level 10`, frames de 20 ms.
+- **Download:** ranges paralelos de 1 MiB (`DOWNLOAD_WORKERS`); arquivos ≤ chunk usariam single-stream — por isso o chunk é pequeno.
+
+## 5. Fluxo RTMP (alternativo)
+
+1. Assistente (admin com manage-calls) obtém URL+chave via `phone.getGroupCallStreamRtmpUrl`.
+2. Se não houver chamada ativa, cria com `phone.createGroupCall` (`rtmp_stream=true`); se a ativa for WebRTC, falha com aviso para encerrá-la antes. Se ele criou a chamada, dá `discardGroupCall` ao sair.
+3. ffmpeg publica H.264 640×360@15 (vídeo preto) + AAC 256k 44.1k para o ingest; objetos só ouvem (stream mode por chunks).
+4. Pause = loop de silêncio/vídeo preto (“hold”); seek/skip/stop reiniciam o processo ffmpeg. A chave fica só em memória.
+
+## 6. Webhook
+
+1. Boot gera secret aleatório (32 bytes → hex) em memória.
+2. Sobe o servidor em `:PORT` no path `/telegram/webhook` validando o header `X-Telegram-Bot-Api-Secret-Token`.
+3. Registra via `setWebhook` (`APP_URL/telegram/webhook`, secret, `drop_pending_updates`, updates `message`+`callback_query`).
+4. O Telegram pode usar no máximo 40 conexões simultâneas (configurado); portas públicas aceitas: 80/88/443/8443/8880 — por isso `PORT` interno fica atrás de proxy/túnel.
+
+## 7. Login do assistente (telefone + código + 2FA)
+
+Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTANT_PHONE`) → código (app/SMS/chamada; `resend` reenvia após o timeout) → senha 2FA oculta (retry em erro) → tratamentos para e-mail exigido/código por e-mail. Número não registrado **não** é criado automaticamente. A sessão salva é reutilizada nos boots seguintes.
+
+## 8. Logs para acompanhar
+
+| Log | Significado |
+|---|---|
+| `assistant connected` | Assistente logado (gotd) |
+| `music bot iniciado (polling\|webhook)` | Updates fluindo |
+| `downloading track ... percent/speed_kbps` | Download em andamento (a cada ≥10%) |
+| `track prepared` | Download validado e em cache |
+| `group call join attempt failed` | Tentativa de join falhou (retry em seguida) |
+| `joined voice chat` (`joined RTMP voice chat`) | Conectado/publicando |
+| `playback started (first music frame)` | Áudio fluindo de verdade |
+| `pause toggled` / `skip requested` | Cliques/comandos de controle |
+| `send panel failed ... Too Many Requests` | Flood do painel — o retry automático respeita o `retry after` |
+
+## 9. Troubleshooting rápido
+
+- **Demora pra tocar:** compare os timestamps de `downloading` → `track prepared` → `joined` → `playback started`. Download lento = rede/CDN; join lento = ICE/rede (veja tentativas); pós-join lento = produtor.
+- **Áudio “de lata”/falhado:** CPU disputada ou perda de pacotes no caminho até o SFU. Teste cabo vs Wi-Fi, outra rede/VPS e o modo RTMP como contraste.
+- **“voice chat already active in WebRTC mode” (RTMP):** encerre a VC atual e não abra outra — no RTMP quem cria a chamada é o bot.
+- **Botões dizem “apenas admins”:** promova o **bot** a admin (ele precisa ler admins e apagar mensagens).
+- **Quota TypeTube (429):** plano gratuito = 750/dia e 20/min; veja `@TypeTubeBot`. Playlists resolvem as faixas sob demanda para não estourar de uma vez.
+- **Login travado:** rode no terminal interativo na primeira vez (código/senha são prompts).
+
+## 10. Build e testes
+
+```bash
+go build -o musicbot ./cmd/bot
+./musicbot -check        # valida token, quota, ffmpeg/ffprobe e o modo configurado
+go test ./...
+go vet ./...
+```
+
+O binário é estático (`CGO_ENABLED=0`); o ffmpeg continua sendo ferramenta externa. O `Dockerfile` inclui ffmpeg na imagem final e persiste cache/sessão em volumes (`music-cache`, `music-session`).

@@ -1,0 +1,1097 @@
+// Package bot implements the Telegram-facing side of the music bot using
+// gotgbot: commands, admin checks and the inline "now playing" panel with
+// playback buttons. Actual audio streaming lives in internal/player and
+// internal/assistant.
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"html"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/PaulSonOfLars/gotgbot/v2"
+	"github.com/PaulSonOfLars/gotgbot/v2/ext"
+	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers"
+	"github.com/PaulSonOfLars/gotgbot/v2/ext/handlers/filters/callbackquery"
+
+	"musicbot/internal/player"
+)
+
+type panelState struct {
+	messageID   int64
+	gen         int64
+	view        string // "player" or "queue"
+	sig         string
+	hasPhoto    bool
+	photoFileID string
+	thumbKey    string // cache key / URL identifying the shown thumbnail
+	nextAllowed time.Time
+}
+
+// pendingMsgs tracks the /play command message and the bot's
+// Searching/Converting status message so they can be deleted once the
+// player panel appears (playing), leaving only the panel in chat.
+type pendingMsgs struct {
+	statusID  int64
+	commandID int64
+}
+
+// Service wires gotgbot handlers to the player manager.
+type Service struct {
+	bot     *gotgbot.Bot
+	players *player.Manager
+	logger  *slog.Logger
+
+	thumbDir   string
+	ffmpegPath string
+	httpClient *http.Client
+
+	mu       sync.Mutex
+	panels   map[int64]*panelState
+	pending  map[int64][]pendingMsgs
+	renderMu sync.Mutex // serializes panel renders to avoid duplicate panels
+}
+
+func New(b *gotgbot.Bot, players *player.Manager, logger *slog.Logger, cacheDir, ffmpegPath string) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	thumbDir := ""
+	if cacheDir != "" {
+		thumbDir = filepath.Join(cacheDir, "thumbs")
+	}
+	svc := &Service{
+		bot:        b,
+		players:    players,
+		logger:     logger,
+		thumbDir:   thumbDir,
+		ffmpegPath: ffmpegPath,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		panels:     make(map[int64]*panelState),
+		pending:    make(map[int64][]pendingMsgs),
+	}
+	go svc.progressTicker()
+	return svc
+}
+
+func (s *Service) Register(dispatcher *ext.Dispatcher) {
+	for _, cmd := range []string{"start", "help"} {
+		dispatcher.AddHandler(handlers.NewCommand(cmd, s.handleStart))
+	}
+	dispatcher.AddHandler(handlers.NewCommand("play", s.handlePlay))
+	dispatcher.AddHandler(handlers.NewCommand("p", s.handlePlay))
+	dispatcher.AddHandler(handlers.NewCommand("queue", s.handleQueue))
+	dispatcher.AddHandler(handlers.NewCommand("fila", s.handleQueue))
+	dispatcher.AddHandler(handlers.NewCommand("now", s.handleNow))
+	dispatcher.AddHandler(handlers.NewCommand("agora", s.handleNow))
+	dispatcher.AddHandler(handlers.NewCommand("skip", s.handleSkip))
+	dispatcher.AddHandler(handlers.NewCommand("pause", s.handlePause))
+	dispatcher.AddHandler(handlers.NewCommand("resume", s.handleResume))
+	dispatcher.AddHandler(handlers.NewCommand("stop", s.handleStop))
+	dispatcher.AddHandler(handlers.NewCommand("seek", s.handleSeek))
+	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("mb:"), s.handleCallback))
+}
+
+// OnSnapshot is the player.Manager update callback: it (re)renders the
+// now-playing panel for the snapshot's chat.
+func (s *Service) OnSnapshot(snap player.Snapshot) {
+	if snap.ChatID == 0 {
+		return
+	}
+	s.render(snap, false)
+}
+
+// ---------- helpers ----------
+
+func chatRef(ctx *ext.Context) (player.ChatRef, bool) {
+	if ctx.EffectiveChat == nil {
+		return player.ChatRef{}, false
+	}
+	chat := ctx.EffectiveChat
+	ref := player.ChatRef{ID: chat.Id, Username: chat.Username}
+	return ref, chat.Type == "supergroup"
+}
+
+func requesterName(ctx *ext.Context) (string, int64) {
+	if ctx.EffectiveMessage != nil && ctx.EffectiveMessage.From != nil {
+		u := ctx.EffectiveMessage.From
+		return formatUser(u), u.Id
+	}
+	if ctx.EffectiveUser != nil {
+		return formatUser(ctx.EffectiveUser), ctx.EffectiveUser.Id
+	}
+	return "alguém", 0
+}
+
+func formatUser(u *gotgbot.User) string {
+	if u.Username != "" {
+		return "@" + u.Username
+	}
+	if u.FirstName != "" {
+		return u.FirstName
+	}
+	return "alguém"
+}
+
+func commandArgs(ctx *ext.Context) string {
+	if ctx.EffectiveMessage == nil {
+		return ""
+	}
+	fields := strings.Fields(ctx.EffectiveMessage.GetText())
+	if len(fields) <= 1 {
+		return ""
+	}
+	return strings.Join(fields[1:], " ")
+}
+
+func (s *Service) reply(ctx *ext.Context, text string) error {
+	if ctx.EffectiveMessage == nil {
+		return nil
+	}
+	_, err := ctx.EffectiveMessage.Reply(s.bot, text, nil)
+	return err
+}
+
+func (s *Service) replyMsg(ctx *ext.Context, text string) (*gotgbot.Message, error) {
+	if ctx.EffectiveMessage == nil {
+		return nil, nil
+	}
+	return ctx.EffectiveMessage.Reply(s.bot, text, nil)
+}
+
+// editStatus edits a previously sent status message in place (used for the
+// Searching -> Converting -> queued staged feedback in /play).
+func (s *Service) editStatus(chatID, messageID int64, text string) {
+	if messageID == 0 {
+		return
+	}
+	if _, _, err := s.bot.EditMessageText(&gotgbot.EditMessageTextOpts{
+		ChatId:    chatID,
+		MessageId: messageID,
+		Text:      text,
+	}); err != nil && !isNotModified(err) {
+		s.logger.Debug("edit status failed", "chat_id", chatID, "error", err)
+	}
+}
+
+func (s *Service) setPending(chatID, statusID, commandID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		s.pending = make(map[int64][]pendingMsgs)
+	}
+	s.pending[chatID] = append(s.pending[chatID], pendingMsgs{statusID: statusID, commandID: commandID})
+}
+
+// clearLastPending removes only the most recent pending entry (used on the
+// /play error path, where that status stays visible as the error message).
+func (s *Service) clearLastPending(chatID int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := s.pending[chatID]
+	if len(list) > 0 {
+		s.pending[chatID] = list[:len(list)-1]
+	}
+}
+
+// progressTicker periodically re-renders playing panels so the progress
+// bar/elapsed time advances in near-real-time (signature buckets the
+// position to 3s, so edits happen at most every ~3 seconds per panel).
+func (s *Service) progressTicker() {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if s.players == nil {
+			continue
+		}
+		s.mu.Lock()
+		chatIDs := make([]int64, 0, len(s.panels))
+		for id := range s.panels {
+			chatIDs = append(chatIDs, id)
+		}
+		s.mu.Unlock()
+		for _, id := range chatIDs {
+			snap, ok := s.players.Snapshot(player.ChatRef{ID: id})
+			if !ok {
+				continue
+			}
+			if snap.State == player.StatePlaying || snap.State == player.StatePaused {
+				s.render(snap, false)
+			}
+		}
+	}
+}
+
+// deletePending deletes the tracked /play command and Searching/Converting
+// status messages. Requires the bot to be a group admin with delete
+// permission; failures are ignored (messages simply stay).
+func (s *Service) deletePending(chatID int64) {
+	s.mu.Lock()
+	list := s.pending[chatID]
+	if len(list) > 0 {
+		delete(s.pending, chatID)
+	}
+	s.mu.Unlock()
+	if len(list) == 0 || s.bot == nil {
+		return
+	}
+	logDebug := func(msg string, err error) {
+		if s.logger != nil {
+			s.logger.Debug(msg, "chat_id", chatID, "error", err)
+		}
+	}
+	for _, p := range list {
+		if p.statusID != 0 {
+			if _, err := s.bot.DeleteMessage(chatID, p.statusID, nil); err != nil {
+				logDebug("delete status message failed", err)
+			}
+		}
+		if p.commandID != 0 && p.commandID != p.statusID {
+			if _, err := s.bot.DeleteMessage(chatID, p.commandID, nil); err != nil {
+				logDebug("delete /play command failed (bot needs delete permission)", err)
+			}
+		}
+	}
+}
+
+// shouldSuppressPanel reports whether a first panel should be withheld
+// until playback actually starts. Forced renders (/now, /queue) and
+// error/waiting states still show a panel.
+func shouldSuppressPanel(snap player.Snapshot, hasExisting bool, force bool) bool {
+	if hasExisting || force {
+		return false
+	}
+	if snap.State == player.StatePreparing {
+		return true
+	}
+	if snap.State == player.StateIdle && snap.Current == nil && len(snap.Queue) > 0 && snap.LastError == "" && !snap.WaitingForVC {
+		return true
+	}
+	return false
+}
+
+func (s *Service) isAdmin(chatID, userID int64) bool {
+	if userID == 0 {
+		return true // anonymous admins: Telegram hides the real user; bot being admin-gated in practice
+	}
+	member, err := s.bot.GetChatMember(chatID, userID, nil)
+	if err != nil {
+		s.logger.Debug("getChatMember failed", "chat_id", chatID, "user_id", userID, "error", err)
+		return false
+	}
+	st := member.GetStatus()
+	return st == "administrator" || st == "creator"
+}
+
+func (s *Service) requireAdmin(ctx *ext.Context) bool {
+	_, userID := requesterName(ctx)
+	if s.isAdmin(ctx.EffectiveChat.Id, userID) {
+		return true
+	}
+	_ = s.reply(ctx, "⛔ Apenas admins do grupo podem controlar a reprodução.")
+	return false
+}
+
+func formatDuration(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	d = d.Round(time.Second)
+	mins := int(d.Minutes())
+	secs := int(d.Seconds()) % 60
+	if mins >= 60 {
+		return fmt.Sprintf("%d:%02d:%02d", mins/60, mins%60, secs)
+	}
+	return fmt.Sprintf("%d:%02d", mins, secs)
+}
+
+// ---------- commands ----------
+
+func (s *Service) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
+	return s.reply(ctx, "🎵 Music Bot\n\n"+
+		"Use /play <nome ou URL> num supergrupo com voice chat ativo.\n"+
+		"Depois use os botões do painel para pausar, pular, voltar/avançar e ver a fila.\n\n"+
+		"Comandos: /play /queue /now /skip /pause /resume /stop /seek <segundos>")
+}
+
+func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /play num supergrupo com voice chat. 🎧")
+	}
+	query := commandArgs(ctx)
+	if query == "" {
+		return s.reply(ctx, "Uso: /play <nome da música ou URL>\nEx.: /play blinding lights")
+	}
+	name, userID := requesterName(ctx)
+
+	// Staged feedback (like other music bots): Searching -> Converting ->
+	// queued. The download/convert/join stages happen right after this in
+	// the playback worker, mirrored by the panel's "Preparando..." state.
+	status, _ := s.replyMsg(ctx, "🔍 Searching...\n⌥⥂ Converting High Quality.... ! Wait 0.5 sec")
+
+	// NOTE: pending deletion tracking is registered only after Enqueue
+	// in the starts-now case below. Registering it before Enqueue would
+	// let the Enqueue notify render delete the status before we can
+	// turn it into a queue notice.
+	snap, pos, added, err := s.players.Enqueue(context.Background(), ref, query, name, userID)
+	if err != nil {
+		if status != nil {
+			s.editStatus(ref.ID, status.MessageId, "❌ Não consegui preparar essa música:\n"+err.Error())
+			return nil
+		}
+		return s.reply(ctx, "❌ Não consegui preparar essa música:\n"+err.Error())
+	}
+
+	firstTitle := query
+	if added > 0 && len(snap.Queue) >= added {
+		firstTitle = snap.Queue[len(snap.Queue)-added].Title
+	} else if snap.CurrentTitle != "" {
+		firstTitle = snap.CurrentTitle
+	}
+	queuedBehind := snap.CurrentTitle != "" && snap.CurrentTitle != firstTitle
+
+	if queuedBehind {
+		// A track is already current/playing: turn the status into a
+		// standalone queue notice (kept visible, NOT deleted by later
+		// panel renders) and delete only the /play command message.
+		// The existing panel is merely edited (queue count) by render.
+		if status != nil {
+			s.editStatus(ref.ID, status.MessageId, queueNoticeText(firstTitle, pos, added))
+		} else {
+			_ = s.reply(ctx, queueNoticeText(firstTitle, pos, added))
+		}
+		if ctx.EffectiveMessage != nil {
+			if _, derr := s.bot.DeleteMessage(ref.ID, ctx.EffectiveMessage.MessageId, nil); derr != nil {
+				s.logger.Debug("delete /play command failed", "chat_id", ref.ID, "error", derr)
+			}
+		}
+		return nil
+	}
+
+	if status != nil {
+		// Starts now: leave the Searching/Converting status standing
+		// during preparation; render() deletes it (and the /play
+		// command) when the panel first appears already playing.
+		if ctx.EffectiveMessage != nil {
+			s.setPending(ref.ID, status.MessageId, ctx.EffectiveMessage.MessageId)
+		}
+		return nil
+	}
+	return s.reply(ctx, fmt.Sprintf("🎵 Na fila: %s", firstTitle))
+}
+
+func queueNoticeText(title string, pos, added int) string {
+	if added > 1 {
+		return fmt.Sprintf("🎵 “%s” foi adicionada à fila (+%d músicas)", title, added-1)
+	}
+	return fmt.Sprintf("🎵 “%s” foi adicionada à fila (posição %d)", title, pos)
+}
+
+func (s *Service) handleQueue(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /queue num supergrupo. 🎧")
+	}
+	s.setView(ref.ID, "queue")
+	snap, ok := s.players.Snapshot(ref)
+	if !ok || (snap.Current == nil && len(snap.Queue) == 0 && snap.CurrentTitle == "") {
+		return s.reply(ctx, "📃 A fila está vazia. Use /play <música>.")
+	}
+	s.render(snap, true)
+	return nil
+}
+
+func (s *Service) handleNow(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /now num supergrupo. 🎧")
+	}
+	s.setView(ref.ID, "player")
+	snap, ok := s.players.Snapshot(ref)
+	if !ok || (snap.Current == nil && len(snap.Queue) == 0 && snap.CurrentTitle == "") {
+		return s.reply(ctx, "Nada tocando no momento. Use /play <música>.")
+	}
+	s.render(snap, true)
+	return nil
+}
+
+func (s *Service) handleSkip(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /skip num supergrupo. 🎧")
+	}
+	if !s.requireAdmin(ctx) {
+		return nil
+	}
+	_, ok := s.players.Skip(ref)
+	if !ok {
+		return s.reply(ctx, "Nada para pular.")
+	}
+	return s.reply(ctx, "⏭ Pulando...")
+}
+
+func (s *Service) handlePause(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /pause num supergrupo. 🎧")
+	}
+	if !s.requireAdmin(ctx) {
+		return nil
+	}
+	snap, ok := s.players.TogglePause(ref)
+	if !ok {
+		return s.reply(ctx, "Nada tocando no momento.")
+	}
+	if snap.Paused {
+		return s.reply(ctx, "⏸ Pausado.")
+	}
+	return s.reply(ctx, "▶ Continuando.")
+}
+
+func (s *Service) handleResume(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /resume num supergrupo. 🎧")
+	}
+	if !s.requireAdmin(ctx) {
+		return nil
+	}
+	snap, _ := s.players.Snapshot(ref)
+	if snap.Paused {
+		s.players.TogglePause(ref)
+		snap, _ = s.players.Snapshot(ref)
+	}
+	if !snap.Running {
+		// Worker stopped (e.g. after a join failure): actually restart it
+		// instead of only flipping the paused flag.
+		if _, err := s.players.Resume(ref); err != nil {
+			if errors.Is(err, player.ErrNothingPlaying) {
+				return s.reply(ctx, "Nada na fila. Use /play <música>.")
+			}
+			return s.reply(ctx, "❌ "+err.Error())
+		}
+		return s.reply(ctx, "▶ Iniciando... se o voice chat ainda não estiver aberto, inicie-o como admin.")
+	}
+	return s.reply(ctx, "▶ Continuando.")
+}
+
+func (s *Service) handleStop(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /stop num supergrupo. 🎧")
+	}
+	if !s.requireAdmin(ctx) {
+		return nil
+	}
+	_, had := s.players.Stop(ref)
+	if !had {
+		return s.reply(ctx, "Já está parado.")
+	}
+	return s.reply(ctx, "⏹ Parado. Fila limpa.")
+}
+
+func (s *Service) handleSeek(b *gotgbot.Bot, ctx *ext.Context) error {
+	ref, isSuper := chatRef(ctx)
+	if !isSuper {
+		return s.reply(ctx, "Use /seek num supergrupo. 🎧")
+	}
+	if !s.requireAdmin(ctx) {
+		return nil
+	}
+	arg := strings.TrimSpace(commandArgs(ctx))
+	secs, err := strconv.Atoi(arg)
+	if err != nil {
+		return s.reply(ctx, "Uso: /seek <segundos> (negativo volta, positivo avança)\nEx.: /seek -30 ou /seek 45")
+	}
+	if !s.players.Seek(ref, time.Duration(secs)*time.Second) {
+		return s.reply(ctx, "Não consegui aplicar o seek agora.")
+	}
+	return s.reply(ctx, fmt.Sprintf("⏩ Seek de %s.", formatSigned(secs)))
+}
+
+func formatSigned(secs int) string {
+	if secs >= 0 {
+		return "+" + strconv.Itoa(secs) + "s"
+	}
+	return strconv.Itoa(secs) + "s"
+}
+
+// ---------- callbacks (buttons) ----------
+
+func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
+	cq := ctx.CallbackQuery
+	if cq == nil || cq.Message == nil {
+		return nil
+	}
+	chat := cq.Message.GetChat()
+	chatID := chat.Id
+	userID := cq.From.Id
+
+	answer := func(text string) {
+		_, _ = b.AnswerCallbackQuery(cq.Id, &gotgbot.AnswerCallbackQueryOpts{Text: text})
+	}
+
+	parts := strings.SplitN(cq.Data, ":", 3)
+	if len(parts) != 3 || parts[0] != "mb" {
+		answer("Botão inválido.")
+		return nil
+	}
+	gen, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		answer("Botão inválido.")
+		return nil
+	}
+	action := parts[2]
+
+	s.mu.Lock()
+	panel := s.panels[chatID]
+	current := panel != nil && panel.gen == gen
+	s.mu.Unlock()
+	if !current {
+		answer("Painel antigo — use /now para abrir um novo.")
+		return nil
+	}
+
+	ref := player.ChatRef{ID: chatID, Username: chat.Username}
+	isAdminUser := func() bool {
+		if s.isAdmin(chatID, userID) {
+			return true
+		}
+		answer("⛔ Apenas admins podem usar este botão.")
+		return false
+	}
+
+	switch action {
+	case "queue":
+		s.setView(chatID, "queue")
+		answer("")
+	case "back":
+		s.setView(chatID, "player")
+		answer("")
+	case "toggle":
+		if !isAdminUser() {
+			return nil
+		}
+		snap, ok := s.players.TogglePause(ref)
+		if !ok {
+			answer("Nada tocando.")
+			return nil
+		}
+		if snap.Paused {
+			answer("⏸ Pausado")
+		} else {
+			answer("▶ Continuando")
+		}
+	case "skip":
+		if !isAdminUser() {
+			return nil
+		}
+		if _, ok := s.players.Skip(ref); !ok {
+			answer("Nada para pular.")
+			return nil
+		}
+		answer("⏭ Pulando")
+	case "stop":
+		if !isAdminUser() {
+			return nil
+		}
+		s.players.Stop(ref)
+		s.setView(chatID, "player")
+		answer("⏹ Parado")
+	case "loop":
+		if !isAdminUser() {
+			return nil
+		}
+		_, loop := s.players.ToggleLoop(ref)
+		if loop {
+			answer("🔁 Loop ligado")
+		} else {
+			answer("Loop desligado")
+		}
+	case "back30":
+		if !isAdminUser() {
+			return nil
+		}
+		s.players.Seek(ref, -30*time.Second)
+		answer("⏪ -30s")
+	case "fwd30":
+		if !isAdminUser() {
+			return nil
+		}
+		s.players.Seek(ref, 30*time.Second)
+		answer("⏩ +30s")
+	default:
+		answer("Ação desconhecida.")
+		return nil
+	}
+
+	if snap, ok := s.players.Snapshot(ref); ok {
+		s.render(snap, true)
+	}
+	return nil
+}
+
+func (s *Service) setView(chatID int64, view string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.panels[chatID]; p != nil {
+		p.view = view
+	}
+}
+
+// ---------- panel rendering ----------
+
+func (s *Service) render(snap player.Snapshot, force bool) {
+	// Renders arrive from many goroutines (enqueue handler, playback
+	// worker, button callbacks). Serialize the whole read-decide-send
+	// cycle or two concurrent renders can both decide to send a new
+	// panel message, leaving orphan duplicates in the chat.
+	s.renderMu.Lock()
+	defer s.renderMu.Unlock()
+
+	s.mu.Lock()
+	panel := s.panels[snap.ChatID]
+	view := "player"
+	var pMessageID int64
+	var pGen int64
+	var pSig, pThumbKey, pPhotoFileID string
+	var pHasPhoto bool
+	var pNextAllowed time.Time
+	if panel != nil {
+		if panel.view != "" {
+			view = panel.view
+		}
+		pMessageID = panel.messageID
+		pGen = panel.gen
+		pSig = panel.sig
+		pHasPhoto = panel.hasPhoto
+		pThumbKey = panel.thumbKey
+		pPhotoFileID = panel.photoFileID
+		pNextAllowed = panel.nextAllowed
+	}
+	gen := snap.Generation
+	if gen <= 0 {
+		gen = 1
+	}
+	s.mu.Unlock()
+
+	caption, sig := s.panelCaption(snap, view)
+	thumbURL := snap.CurrentThumbURL
+	thumbKey := thumbKeyOf(snap)
+	hasThumb := thumbURL != ""
+	if shouldSuppressPanel(snap, pMessageID != 0, force) {
+		// First panel waits until playback actually starts; the
+		// Searching/Converting status covers the preparation phase.
+		return
+	}
+	if !pNextAllowed.IsZero() && time.Now().Before(pNextAllowed) {
+		// Telegram asked us to back off (flood control); the next
+		// ticker tick after the window will render again because the
+		// stored signature was not updated.
+		return
+	}
+	if pMessageID != 0 && pGen == gen && !force && pSig == sig {
+		return
+	}
+
+	markup := s.panelKeyboard(snap, gen, view)
+
+	updatePanel := func(messageID int64, hasPhoto bool, photoFileID, tk string) {
+		s.mu.Lock()
+		if s.panels[snap.ChatID] == nil {
+			s.panels[snap.ChatID] = &panelState{}
+		}
+		p := s.panels[snap.ChatID]
+		p.messageID = messageID
+		p.gen = gen
+		p.view = view
+		p.sig = sig
+		p.hasPhoto = hasPhoto
+		p.photoFileID = photoFileID
+		p.thumbKey = tk
+		p.nextAllowed = time.Time{}
+		s.mu.Unlock()
+	}
+	sendText := func() bool {
+		s.deletePending(snap.ChatID)
+		msg, err := s.bot.SendMessage(snap.ChatID, caption, &gotgbot.SendMessageOpts{
+			ParseMode:   "HTML",
+			ReplyMarkup: markup,
+		})
+		if err != nil {
+			s.logger.Warn("send panel failed", "chat_id", snap.ChatID, "error", err)
+			if d := parseRetryAfter(err); d > 0 {
+				s.setRetryAfter(snap.ChatID, d)
+			}
+			return false
+		}
+		updatePanel(msg.MessageId, false, "", thumbKey)
+		return true
+	}
+	sendPhotoPanel := func() bool {
+		s.deletePending(snap.ChatID)
+		opts := &gotgbot.SendPhotoOpts{Caption: caption, ParseMode: "HTML", ReplyMarkup: markup}
+		if path, err := s.ensureThumbFile(thumbURL); err == nil {
+			if f, ferr := os.Open(path); ferr == nil {
+				msg, serr := s.bot.SendPhoto(snap.ChatID, gotgbot.InputFileByReader("thumb.jpg", f), opts)
+				_ = f.Close()
+				if serr == nil {
+					updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey)
+					return true
+				}
+				if d := parseRetryAfter(serr); d > 0 {
+					s.setRetryAfter(snap.ChatID, d)
+					return false
+				}
+				s.logger.Debug("sendPhoto upload failed, trying URL", "chat_id", snap.ChatID, "error", serr)
+			}
+		} else {
+			s.logger.Debug("thumb download failed, trying URL", "chat_id", snap.ChatID, "error", err)
+		}
+		msg, err := s.bot.SendPhoto(snap.ChatID, gotgbot.InputFileByURL(thumbURL), opts)
+		if err != nil {
+			s.logger.Debug("sendPhoto URL failed", "chat_id", snap.ChatID, "error", err)
+			if d := parseRetryAfter(err); d > 0 {
+				s.setRetryAfter(snap.ChatID, d)
+			}
+			return false
+		}
+		updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey)
+		return true
+	}
+
+	if pMessageID != 0 {
+		// Existing panel (any generation: reuse the same message across
+		// worker restarts instead of deleting + resending a new player).
+		// Any queued /play statuses are now reflected in the panel
+		// (queue count), so clean them up here too.
+		s.deletePending(snap.ChatID)
+		handled := false
+		if pHasPhoto {
+			if !hasThumb && thumbKey != pThumbKey {
+				// New track without a thumbnail: a photo message cannot
+				// become text, so delete and recreate below.
+				_, _ = s.bot.DeleteMessage(snap.ChatID, pMessageID, nil)
+			} else if hasThumb && thumbKey != pThumbKey {
+				media, closer := s.thumbMedia(thumbURL, caption)
+				edited, _, err := s.bot.EditMessageMedia(*media, &gotgbot.EditMessageMediaOpts{
+					ChatId:      snap.ChatID,
+					MessageId:   pMessageID,
+					ReplyMarkup: markup,
+				})
+				if closer != nil {
+					_ = closer.Close()
+				}
+				if err == nil || isNotModified(err) {
+					fid := largestPhotoID(edited)
+					if fid == "" {
+						fid = pPhotoFileID
+					}
+					updatePanel(pMessageID, true, fid, thumbKey)
+					handled = true
+				} else if isMessageGone(err) {
+					s.logger.Debug("editMessageMedia failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
+				} else {
+					// Transient/flood error: keep the existing panel and
+					// retry on the next tick instead of sending a new
+					// panel (which compounds flood limits/duplicates).
+					s.setRetryAfter(snap.ChatID, parseRetryAfter(err))
+					s.logger.Warn("editMessageMedia failed (transient), will retry", "chat_id", snap.ChatID, "error", err)
+					return
+				}
+			} else {
+				_, _, err := s.bot.EditMessageCaption(&gotgbot.EditMessageCaptionOpts{
+					ChatId:      snap.ChatID,
+					MessageId:   pMessageID,
+					Caption:     caption,
+					ParseMode:   "HTML",
+					ReplyMarkup: markup,
+				})
+				if err == nil || isNotModified(err) {
+					updatePanel(pMessageID, true, pPhotoFileID, pThumbKey)
+					handled = true
+				} else if isMessageGone(err) {
+					s.logger.Debug("editMessageCaption failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
+				} else {
+					s.setRetryAfter(snap.ChatID, parseRetryAfter(err))
+					s.logger.Warn("editMessageCaption failed (transient), will retry", "chat_id", snap.ChatID, "error", err)
+					return
+				}
+			}
+		} else if hasThumb && thumbKey != pThumbKey {
+			// Text panel -> photo only when the track changed. On the
+			// same track, keep editing the existing text panel instead
+			// of deleting/recreating it (duplicate player messages).
+			_, _ = s.bot.DeleteMessage(snap.ChatID, pMessageID, nil)
+		} else {
+			_, _, err := s.bot.EditMessageText(&gotgbot.EditMessageTextOpts{
+				ChatId:      snap.ChatID,
+				MessageId:   pMessageID,
+				Text:        caption,
+				ParseMode:   "HTML",
+				ReplyMarkup: markup,
+			})
+			if err == nil || isNotModified(err) {
+				updatePanel(pMessageID, false, "", thumbKey)
+				handled = true
+			} else if isMessageGone(err) {
+				s.logger.Debug("editMessageText failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
+			} else {
+				s.setRetryAfter(snap.ChatID, parseRetryAfter(err))
+				s.logger.Warn("editMessageText failed (transient), will retry", "chat_id", snap.ChatID, "error", err)
+				return
+			}
+		}
+		if handled {
+			return
+		}
+		s.mu.Lock()
+		if p := s.panels[snap.ChatID]; p != nil && p.messageID == pMessageID {
+			p.messageID = 0
+		}
+		s.mu.Unlock()
+	}
+
+	if hasThumb && sendPhotoPanel() {
+		return
+	}
+	sendText()
+}
+
+// panelCaption builds the HTML caption/text for the panel and a dedupe
+// signature. The track title links to the source page when known.
+func (s *Service) panelCaption(snap player.Snapshot, view string) (string, string) {
+	if view == "queue" {
+		var b strings.Builder
+		b.WriteString("📃 <b>Fila</b>\n\n")
+		if snap.CurrentTitle != "" {
+			b.WriteString("▶ Tocando: " + esc(truncateRunes(snap.CurrentTitle, 80)) + "\n\n")
+		}
+		if len(snap.Queue) == 0 {
+			b.WriteString("Nenhuma música na fila.")
+		} else {
+			for i, e := range snap.Queue {
+				if i >= 8 {
+					fmt.Fprintf(&b, "\n…e mais %d", len(snap.Queue)-8)
+					break
+				}
+				fmt.Fprintf(&b, "%d. %s\n", i+1, esc(truncateRunes(e.Title, 70)))
+			}
+		}
+		return strings.TrimSpace(b.String()), "queue|" + snap.CurrentTitle + "|" + snap.CurrentThumbURL + "|" + queueSig(snap.Queue)
+	}
+
+	title := snap.CurrentTitle
+	if snap.Current != nil && snap.Current.Title != "" {
+		title = snap.Current.Title
+	}
+	title = truncateRunes(title, 140)
+
+	var b strings.Builder
+	switch {
+	case snap.State == player.StatePreparing:
+		b.WriteString("⏳ <b>Preparando...</b>\n")
+	case snap.Paused:
+		b.WriteString("⏸ <b>Pausado</b>\n")
+	case snap.State == player.StatePlaying:
+		// No "playing now" header; the title line follows directly.
+	default:
+		b.WriteString("🎵 <b>Music Bot</b>\n")
+	}
+
+	if title != "" {
+		if snap.CurrentWebpageURL != "" {
+			fmt.Fprintf(&b, "<a href=\"%s\">%s</a>\n", esc(snap.CurrentWebpageURL), esc(title))
+		} else {
+			b.WriteString(esc(title) + "\n")
+		}
+	}
+	if snap.CurrentArtist != "" {
+		b.WriteString("🎤 " + esc(truncateRunes(snap.CurrentArtist, 80)) + "\n")
+	}
+	if snap.Current != nil {
+		if d := formatDuration(snap.Current.Duration); d != "" {
+			pos := snap.Position
+			if pos < 0 {
+				pos = 0
+			}
+			if pos > snap.Current.Duration {
+				pos = snap.Current.Duration
+			}
+			fmt.Fprintf(&b, "%s %s / %s\n", progressBar(pos, snap.Current.Duration), formatDuration(pos), d)
+		}
+		if snap.Current.RequestedByName != "" {
+			b.WriteString("Pedido por " + esc(snap.Current.RequestedByName) + "\n")
+		}
+	} else if snap.WaitingForVC {
+		b.WriteString("Aguardando voice chat — inicie a chamada e use /resume.\n")
+	}
+	b.WriteString(fmt.Sprintf("📃 Fila: %d música(s)", len(snap.Queue)))
+	if snap.Loop {
+		b.WriteString(" • 🔁 loop ligado")
+	}
+	if snap.LastError != "" && snap.State == player.StateIdle {
+		b.WriteString("\n\n⚠️ " + esc(snap.LastError))
+	}
+
+	// Position bucket (5s) drives the periodic progress refresh without
+	// editing the message too often (Telegram flood limits).
+	posBucket := 0
+	if snap.Current != nil && snap.Current.Duration > 0 {
+		posBucket = int(snap.Position.Seconds()) / 5
+	}
+	sig := string(snap.State) + "|" + title + "|" + snap.CurrentArtist + "|" + snap.CurrentWebpageURL + "|" + snap.CurrentThumbURL + "|" +
+		strconv.FormatBool(snap.Paused) + "|" + strconv.FormatBool(snap.Loop) + "|" +
+		strconv.Itoa(len(snap.Queue)) + "|" + queueSig(snap.Queue) + "|" + snap.LastError + "|" + strconv.Itoa(posBucket)
+	return strings.TrimSpace(b.String()), sig
+}
+
+func esc(s string) string { return html.EscapeString(s) }
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max <= 1 {
+		return "…"
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func progressBar(pos, total time.Duration) string {
+	if total <= 0 {
+		return ""
+	}
+	const cells = 10
+	filled := int(pos * time.Duration(cells) / total)
+	if filled < 0 {
+		filled = 0
+	}
+	if filled > cells {
+		filled = cells
+	}
+	return strings.Repeat("▰", filled) + strings.Repeat("▱", cells-filled)
+}
+
+func thumbKeyOf(snap player.Snapshot) string {
+	if snap.Current != nil && snap.Current.CacheKey != "" {
+		return "k:" + snap.Current.CacheKey
+	}
+	return "u:" + snap.CurrentThumbURL
+}
+
+func isNotModified(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "message is not modified")
+}
+
+var retryAfterRe = regexp.MustCompile(`(?i)retry after (\d+)`)
+
+// parseRetryAfter extracts Telegram's flood-wait duration, if present.
+func parseRetryAfter(err error) time.Duration {
+	if err == nil {
+		return 0
+	}
+	m := retryAfterRe.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+	n, cerr := strconv.Atoi(m[1])
+	if cerr != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// isMessageGone reports whether a panel edit failed because the message
+// no longer exists (only then should the panel be recreated).
+func isMessageGone(err error) bool {
+	if err == nil || isNotModified(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "message to edit not found") ||
+		strings.Contains(msg, "message_id_invalid") ||
+		(strings.Contains(msg, "message") && strings.Contains(msg, "not found"))
+}
+
+// setRetryAfter records a per-chat flood-control deadline; renders are
+// skipped until it passes (the stored signature is left untouched so the
+// next render retries the same update).
+func (s *Service) setRetryAfter(chatID int64, d time.Duration) {
+	if d <= 0 {
+		d = 5 * time.Second
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.panels == nil {
+		s.panels = make(map[int64]*panelState)
+	}
+	p := s.panels[chatID]
+	if p == nil {
+		p = &panelState{}
+		s.panels[chatID] = p
+	}
+	p.nextAllowed = time.Now().Add(d)
+}
+
+func largestPhotoID(msg *gotgbot.Message) string {
+	if msg == nil || len(msg.Photo) == 0 {
+		return ""
+	}
+	return msg.Photo[len(msg.Photo)-1].FileId
+}
+
+func queueSig(queue []*player.QueueEntry) string {
+	parts := make([]string, 0, len(queue))
+	for _, e := range queue {
+		parts = append(parts, e.Title)
+	}
+	return strings.Join(parts, ";")
+}
+
+func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) gotgbot.InlineKeyboardMarkup {
+	cb := func(action string) string { return fmt.Sprintf("mb:%d:%s", gen, action) }
+
+	if view == "queue" {
+		return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{
+			{Text: "⬅️", CallbackData: cb("back")},
+		}}}
+	}
+
+	// Icon-only buttons (no text labels).
+	pauseLabel := "⏸"
+	if snap.Paused {
+		pauseLabel = "▶"
+	}
+	loopLabel := "🔁"
+	if snap.Loop {
+		loopLabel = "🔁✓"
+	}
+	secondRow := []gotgbot.InlineKeyboardButton{
+		{Text: "📃", CallbackData: cb("queue")},
+		{Text: loopLabel, CallbackData: cb("loop")},
+		{Text: "⏹", CallbackData: cb("stop")},
+	}
+
+	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
+		{
+			{Text: "⏪", CallbackData: cb("back30")},
+			{Text: pauseLabel, CallbackData: cb("toggle")},
+			{Text: "⏩", CallbackData: cb("fwd30")},
+			{Text: "⏭", CallbackData: cb("skip")},
+		},
+		secondRow,
+	}}
+}

@@ -1,0 +1,168 @@
+# 🎵 MusicBot — Telegram voice chat music bot em Go
+
+Bot de grupo do Telegram que toca música no **voice chat** usando:
+
+- **[gotgbot](https://github.com/PaulSonOfLars/gotgbot)** — comandos e botões (Bot API);
+- **[gotd](https://github.com/gotd/td)** — conexão MTProto de uma **conta de usuário assistente** que entra na chamada;
+- **[TypeTube-Go](https://github.com/playeon/TypeTube-Go)** — busca/resolução/download em 18 plataformas;
+- **ffmpeg/libopus** — conversão local para Opus 48 kHz estéreo, frames de 20 ms.
+
+## Como funciona o áudio (sem “falhar” no meio)
+
+```text
+/play blinding lights
+  → TypeTube resolve (YouTube Music por padrão p/ texto; URL = auto-detect)
+  → baixa o arquivo de áudio COMPLETO p/ cache local (nunca stream direto da URL)
+  → ffprobe valida codec/duração
+  → ffmpeg local produz frames Opus (stream-copy do melhor Opus disponível
+    se já for 48k estéreo; senão transcodifica p/ Opus 192k c10) com buffer
+    de leitura (~5s)
+  → player envia 1 pacote RTP a cada 20ms, seq/timestamp contínuos na sessão
+  → gotd transmite no voice chat
+```
+
+A fila é resolvida (metadados) já no pedido, mas o **download da próxima só começa quando a atual termina**; entre faixas o assistente **fica na call** (keep-alive de 10 min) para não pagar o join de novo. Pausa, seek e troca de faixa emitem frames de silêncio para não congelar o relógio RTP; pular uma faixa pausada já começa a próxima tocando.
+
+```text
+┌─ Grupo (supergrupo + voice chat ativo)
+│   Usuário: /play <nome ou URL>
+│   Bot (gotgbot): painel com thumb + título clicável e botões só de ícones
+│        [⏪][⏸/▶][⏩][⏭]  [📃][🔁][⏹]
+│   Assistente (gotd, conta de usuário): entra na chamada e transmite
+└─ TypeTube-Go: resolve + baixa arquivo → cache local
+```
+
+## Comandos
+
+| Comando | Quem pode | O que faz |
+|---|---|---|
+| `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) e playlists (expande até 25 faixas). Status Searching/Converting durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
+| `/queue` / `/fila` | Membros | Abre o painel na visão de fila |
+| `/now` / `/agora` | Membros | Reabre/atualiza o painel da faixa atual |
+| `/skip` | Admins | Pula a faixa atual |
+| `/pause` / `/resume` | Admins | Pausa/continua (retoma fila parada) |
+| `/stop` | Admins | Para e limpa a fila; o assistente sai da chamada |
+| `/seek <segundos>` | Admins | Ex.: `/seek -30`, `/seek 45` |
+
+Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pular, fila, loop, parar — com validação de admin no clique. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+
+## Pré-requisitos
+
+1. **Bot do Telegram** — fale com [@BotFather](https://t.me/BotFather), `/newbot`, guarde o token.
+   - Adicione o bot ao supergrupo e **promova-o a admin** (necessário para o bot verificar admins do grupo).
+   - Opcional no BotFather: `/setprivacy` → *Disable* (não é obrigatório para comandos/botões).
+2. **API key da TypeTube** — grátis pelo [@TypeTubeBot](https://t.me/TypeTubeBot) no Telegram.
+3. **Conta assistente dedicada** (não use sua conta principal):
+   - crie `api_id`/`api_hash` em [my.telegram.org](https://my.telegram.org);
+   - entre com essa conta no supergrupo de teste (manualmente, pelo app);
+   - um admin humano **inicia o voice chat** — o assistente entra nele em seguida.
+4. **ffmpeg com libopus** e **ffprobe** — três opções: (a) o do sistema (`pacman -S ffmpeg` no Arch, `apt install ffmpeg` no Debian); (b) o Docker, cuja imagem já inclui o ffmpeg; (c) **embutido no projeto**: `./scripts/fetch-ffmpeg.sh` baixa um build estático oficial para `third_party/ffmpeg/` (ignorado pelo Git) e o bot passa a usá-lo automaticamente quando `FFMPEG_PATH`/`FFPROBE_PATH` não estão definidos.
+
+## Rodando localmente
+
+```bash
+cp .env.example .env   # preencha os valores
+go build -o musicbot ./cmd/bot
+./musicbot -check      # valida token, quota TypeTube, ffmpeg/ffprobe
+./musicbot             # primeira vez: login por telefone — digite o número da conta
+                       # assistente, o código recebido e a senha 2FA (oculta)
+```
+
+Na primeira execução em modo `gotd`, o login é **por número de telefone**: o bot pede o número (use `TELEGRAM_ASSISTANT_PHONE` no `.env` para fixá-lo ou digite no terminal), envia o código e pede a **senha 2FA** (digitação oculta), com nova tentativa em caso de código/senha errados. Depois a sessão fica salva em `ASSISTANT_SESSION_FILE` — **trate esse arquivo como uma senha**: permissão restrita, fora do Git. O número precisa já estar registrado no Telegram (o bot não cria contas).
+
+Sem credenciais do assistente, defina `ASSISTANT_MODE=dryrun`: comandos, fila, download e player funcionam, mas nenhum áudio real sai (útil para testar).
+
+## Rodando com Docker
+
+```bash
+cp .env.example .env   # preencha os valores
+docker compose up --build
+```
+
+No primeiro login do assistente, rode uma vez de forma interativa para digitar telefone/código/2FA, ou gere a sessão localmente e copie o arquivo para o volume `music-session`. Cache de músicas e sessão persistem nos volumes `music-cache` e `music-session`.
+
+## Configuração (`.env`)
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | — | Token do BotFather |
+| `TYPETUBE_API_KEY` | — | Chave TypeTube |
+| `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
+| `ASSISTANT_MODE` | auto | `gotd` (WebRTC, VC interativa), `rtmp` (ffmpeg via chave de transmissão, só ouvintes) ou `dryrun` (sem áudio) |
+| `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
+| `APP_URL` | — | URL pública HTTPS no modo webhook (endpoint: `APP_URL/telegram/webhook`) |
+| `PORT` | `8000` | Porta interna do servidor webhook (atrás de proxy/túnel para o `APP_URL`) |
+| `TELEGRAM_APP_ID` / `TELEGRAM_APP_HASH` | — | Credenciais do assistente (my.telegram.org) |
+| `TELEGRAM_ASSISTANT_PHONE` | — (pergunta no terminal) | Número da conta assistente (`+55...`) |
+| `ASSISTANT_SESSION_FILE` | `data/session.json` | Sessão MTProto do assistente |
+| `MUSIC_CACHE_DIR` | `data/cache` | Cache de arquivos baixados |
+| `OPUS_BITRATE` | `192k` | Bitrate da conversão p/ Opus (quando não é stream-copy) |
+| `DOWNLOAD_WORKERS` | `6` | Workers de download paralelo da TypeTube (chunks de 1 MiB) |
+
+## Webhook (opcional)
+
+Com `MODE=webhook` (e `APP_URL`/`PORT` definidos), o Telegram passa a fazer POST direto no nosso servidor em vez do long polling — sem os warnings de `getUpdates` timeout e com updates/clicks chegando na hora. O secret é **gerado a cada boot** e registrado via `setWebhook` (não fica no `.env` nem no log). Como o Telegram só entrega em portas públicas 443/80/88/8443/8880, o `PORT` interno precisa estar atrás de um reverse proxy ou túnel, por exemplo:
+
+```text
+# Caddyfile
+bot.exemplo.com {
+    reverse_proxy 127.0.0.1:8000
+}
+```
+
+Depois é só subir com `MODE=webhook APP_URL=https://bot.exemplo.com ./musicbot`. Sem `MODE` (ou `MODE=polling`), o comportamento atual é mantido.
+
+## Modo RTMP (plano B)
+
+Com `ASSISTANT_MODE=rtmp`, em vez de falar como participante via WebRTC, o bot
+**empurra a música via ffmpeg usando a chave de transmissão** do Telegram
+(`phone.getGroupCallStreamRtmpUrl` + `phone.createGroupCall` com `rtmp_stream`):
+
+- A conta assistente precisa ser **admin do grupo com permissão de gerenciar chamadas** para criar a livestream RTMP e obter a chave.
+- O ffmpeg publica vídeo preto parado (640×360) + áudio AAC 256k; pausa usa um loop de silêncio/vídeo preto.
+- **Todos os outros participantes são apenas ouvintes** nesse modo (ninguém mais pode falar/publicar) e a latência de playback é maior (buffer de chunks do servidor).
+- A chave de transmissão é segredo: fica só em memória, nunca é logada; `revoke` gera uma nova.
+- Em troca, some o envio manual de pacotes RTP/WebRTC — útil se a rede/CPU local estiver deixando o áudio WebRTC “de lata”.
+
+## Limitações do MVP
+
+- **Um voice chat por vez:** uma conta assistente = uma chamada simultânea. Outros grupos aguardam na fila (o painel mostra o estado).
+- **Modo WebRTC:** supergrupos com voice chat já iniciado por um admin (no modo RTMP o bot cria a livestream).
+- Resolução de grupos privados pelo assistente usa os diálogos recentes da conta (primeiras ~100 conversas) ou o `@username` público do grupo. Mantenha o assistente ativo no grupo.
+- Fila em memória: reiniciar o bot limpa a fila (o cache de músicas permanece).
+- Playlists expandem só a primeira página retornada pela API (até 25 faixas; sem paginação por cursor ainda).
+- Sem botão de volume por enquanto (exige reprocessar o áudio; entra depois dos controles básicos).
+- Sem `/vplay` e persistência em banco — próximos passos. Detalhes operacionais em [REFERENCE.md](REFERENCE.md).
+
+## Estrutura
+
+```text
+cmd/bot/main.go          wiring, -check, sinais, polling/webhook
+internal/config          .env/ambiente (MODE, APP_URL, PORT, modos do assistente)
+internal/bot             gotgbot: comandos, botões, painel com thumb, permissões, anti-flood
+internal/player          fila por chat, estados, ritmo RTP, seek/pause/skip, keep-alive
+internal/music           adaptador TypeTube: resolve, playlists/links, escolhe stream, baixa, cache
+internal/stream          ffprobe + ffmpeg → frames Opus (demuxer Ogg)
+internal/assistant       gotd: login por telefone+código+2FA, join com retry/WriteAudio, publicador RTMP; modo dryrun
+```
+
+## Testes
+
+```bash
+go test ./...
+go vet ./...
+```
+
+Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com silêncio, skip (inclusive skip durante pause), stop, seek reiniciando o produtor no offset certo, keep-alive entre faixas, fallback RTP quando o publisher está desabilitado, demuxer Ogg, produção real com ffmpeg (se presente), seleção/extração de campos da TypeTube (thumb/artista/link), normalização de links do YouTube, expansão de playlist, painel (caption clicável, teclado só ícones, anti-flood com `retry after`), fluxo de login por telefone/2FA com sessão fake e parsing de `MODE`/`APP_URL`/`PORT` — tudo sem Telegram real.
+
+## Troubleshooting
+
+- **“no active voice chat”** — inicie o voice chat no grupo (admin) e use `/play` de novo ou `/resume`.
+- **“chat not found in assistant dialogs”** — a conta assistente ainda não entrou no grupo, ou o grupo não está nos diálogos recentes dela.
+- **“Apenas admins” nos botões** — promova o **bot** a admin do grupo (ele precisa conseguir ler os admins); para apagar comando/status, ele também precisa da permissão de apagar mensagens.
+- **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call (keep-alive). Se persistir, teste outra rede/VPS ou o modo RTMP.
+- **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.
+- **ffmpeg sem libopus** — erro ao iniciar; instale um ffmpeg completo ou use o Docker.
+- **Quota/429 da TypeTube** — veja o plano em `@TypeTubeBot`; o bot mostra o erro no painel.
+- **Login do assistente travado esperando código/senha** — rode o bot num terminal interativo (não como serviço destacado) na primeira vez; depois que a sessão for salva, pode rodar em background/Docker.
+- **Código de login não chega** — confira o número (formato `+55...`), olhe as outras sessões do Telegram (o código costuma ir para lá primeiro) e digite `resend` no prompt após o timeout.

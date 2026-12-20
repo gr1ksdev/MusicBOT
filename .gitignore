@@ -1,0 +1,9 @@
+.env
+data/
+*.session
+session.json
+*.part
+bin/
+third_party/
+musicbot
+*.log

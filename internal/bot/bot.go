@@ -1,5 +1,5 @@
 // Package bot implements the Telegram-facing side of the music bot using
-// gotgbot: commands, admin checks and the inline "now playing" panel with
+// gotgbot: commands and the inline "now playing" panel with
 // playback buttons. Actual audio streaming lives in internal/player and
 // internal/assistant.
 package bot
@@ -280,28 +280,6 @@ func shouldSuppressPanel(snap player.Snapshot, hasExisting bool, force bool) boo
 	return false
 }
 
-func (s *Service) isAdmin(chatID, userID int64) bool {
-	if userID == 0 {
-		return true // anonymous admins: Telegram hides the real user; bot being admin-gated in practice
-	}
-	member, err := s.bot.GetChatMember(chatID, userID, nil)
-	if err != nil {
-		s.logger.Debug("getChatMember failed", "chat_id", chatID, "user_id", userID, "error", err)
-		return false
-	}
-	st := member.GetStatus()
-	return st == "administrator" || st == "creator"
-}
-
-func (s *Service) requireAdmin(ctx *ext.Context) bool {
-	_, userID := requesterName(ctx)
-	if s.isAdmin(ctx.EffectiveChat.Id, userID) {
-		return true
-	}
-	_ = s.reply(ctx, "⛔ Apenas admins do grupo podem controlar a reprodução.")
-	return false
-}
-
 func formatDuration(d time.Duration) string {
 	if d <= 0 {
 		return ""
@@ -431,9 +409,6 @@ func (s *Service) handleSkip(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /skip num supergrupo. 🎧")
 	}
-	if !s.requireAdmin(ctx) {
-		return nil
-	}
 	_, ok := s.players.Skip(ref)
 	if !ok {
 		return s.reply(ctx, "Nada para pular.")
@@ -445,9 +420,6 @@ func (s *Service) handlePause(b *gotgbot.Bot, ctx *ext.Context) error {
 	ref, isSuper := chatRef(ctx)
 	if !isSuper {
 		return s.reply(ctx, "Use /pause num supergrupo. 🎧")
-	}
-	if !s.requireAdmin(ctx) {
-		return nil
 	}
 	snap, ok := s.players.TogglePause(ref)
 	if !ok {
@@ -463,9 +435,6 @@ func (s *Service) handleResume(b *gotgbot.Bot, ctx *ext.Context) error {
 	ref, isSuper := chatRef(ctx)
 	if !isSuper {
 		return s.reply(ctx, "Use /resume num supergrupo. 🎧")
-	}
-	if !s.requireAdmin(ctx) {
-		return nil
 	}
 	snap, _ := s.players.Snapshot(ref)
 	if snap.Paused {
@@ -491,9 +460,6 @@ func (s *Service) handleStop(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /stop num supergrupo. 🎧")
 	}
-	if !s.requireAdmin(ctx) {
-		return nil
-	}
 	_, had := s.players.Stop(ref)
 	if !had {
 		return s.reply(ctx, "Já está parado.")
@@ -505,9 +471,6 @@ func (s *Service) handleSeek(b *gotgbot.Bot, ctx *ext.Context) error {
 	ref, isSuper := chatRef(ctx)
 	if !isSuper {
 		return s.reply(ctx, "Use /seek num supergrupo. 🎧")
-	}
-	if !s.requireAdmin(ctx) {
-		return nil
 	}
 	arg := strings.TrimSpace(commandArgs(ctx))
 	secs, err := strconv.Atoi(arg)
@@ -536,7 +499,6 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 	chat := cq.Message.GetChat()
 	chatID := chat.Id
-	userID := cq.From.Id
 
 	answer := func(text string) {
 		_, _ = b.AnswerCallbackQuery(cq.Id, &gotgbot.AnswerCallbackQueryOpts{Text: text})
@@ -564,13 +526,6 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	ref := player.ChatRef{ID: chatID, Username: chat.Username}
-	isAdminUser := func() bool {
-		if s.isAdmin(chatID, userID) {
-			return true
-		}
-		answer("⛔ Apenas admins podem usar este botão.")
-		return false
-	}
 
 	switch action {
 	case "queue":
@@ -580,9 +535,6 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		s.setView(chatID, "player")
 		answer("")
 	case "toggle":
-		if !isAdminUser() {
-			return nil
-		}
 		snap, ok := s.players.TogglePause(ref)
 		if !ok {
 			answer("Nada tocando.")
@@ -594,25 +546,16 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 			answer("▶ Continuando")
 		}
 	case "skip":
-		if !isAdminUser() {
-			return nil
-		}
 		if _, ok := s.players.Skip(ref); !ok {
 			answer("Nada para pular.")
 			return nil
 		}
 		answer("⏭ Pulando")
 	case "stop":
-		if !isAdminUser() {
-			return nil
-		}
 		s.players.Stop(ref)
 		s.setView(chatID, "player")
 		answer("⏹ Parado")
 	case "loop":
-		if !isAdminUser() {
-			return nil
-		}
 		_, loop := s.players.ToggleLoop(ref)
 		if loop {
 			answer("🔁 Loop ligado")
@@ -620,15 +563,9 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 			answer("Loop desligado")
 		}
 	case "back30":
-		if !isAdminUser() {
-			return nil
-		}
 		s.players.Seek(ref, -30*time.Second)
 		answer("⏪ -30s")
 	case "fwd30":
-		if !isAdminUser() {
-			return nil
-		}
 		s.players.Seek(ref, 30*time.Second)
 		answer("⏩ +30s")
 	default:

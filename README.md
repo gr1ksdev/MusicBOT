@@ -39,17 +39,17 @@ A fila é resolvida (metadados) já no pedido, mas o **download da próxima só 
 | `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) e playlists (expande até 25 faixas). Status Searching/Converting durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
 | `/queue` / `/fila` | Membros | Abre o painel na visão de fila |
 | `/now` / `/agora` | Membros | Reabre/atualiza o painel da faixa atual |
-| `/skip` | Admins | Pula a faixa atual |
-| `/pause` / `/resume` | Admins | Pausa/continua (retoma fila parada) |
-| `/stop` | Admins | Para e limpa a fila; o assistente sai da chamada |
-| `/seek <segundos>` | Admins | Ex.: `/seek -30`, `/seek 45` |
+| `/skip` | Membros | Pula a faixa atual |
+| `/pause` / `/resume` | Membros | Pausa/continua (retoma fila parada) |
+| `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
+| `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
 
-Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pular, fila, loop, parar — com validação de admin no clique. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pular, fila, loop, parar — e qualquer membro do grupo pode usá-los. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 
 ## Pré-requisitos
 
 1. **Bot do Telegram** — fale com [@BotFather](https://t.me/BotFather), `/newbot`, guarde o token.
-   - Adicione o bot ao supergrupo e **promova-o a admin** (necessário para o bot verificar admins do grupo).
+   - Adicione o bot ao supergrupo. **Promova-o a admin** apenas para ele poder apagar a mensagem de comando/status (o controle da reprodução é de qualquer membro, sem essa permissão).
    - Opcional no BotFather: `/setprivacy` → *Disable* (não é obrigatório para comandos/botões).
 2. **API key da TypeTube** — grátis pelo [@TypeTubeBot](https://t.me/TypeTubeBot) no Telegram.
 3. **Conta assistente dedicada** (não use sua conta principal):
@@ -159,7 +159,7 @@ Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com
 
 - **“no active voice chat”** — inicie o voice chat no grupo (admin) e use `/play` de novo ou `/resume`.
 - **“chat not found in assistant dialogs”** — a conta assistente ainda não entrou no grupo, ou o grupo não está nos diálogos recentes dela.
-- **“Apenas admins” nos botões** — promova o **bot** a admin do grupo (ele precisa conseguir ler os admins); para apagar comando/status, ele também precisa da permissão de apagar mensagens.
+- **Botão não responde para um membro** — confira se o clique foi no painel atual (um painel antigo é ignorado; use `/now`) e se o bot não está sem permissão de apagar mensagens, o que só afeta a limpeza de comando/status.
 - **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call (keep-alive). Se persistir, teste outra rede/VPS ou o modo RTMP.
 - **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.
 - **ffmpeg sem libopus** — erro ao iniciar; instale um ffmpeg completo ou use o Docker.

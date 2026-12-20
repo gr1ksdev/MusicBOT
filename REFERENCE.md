@@ -48,13 +48,13 @@ O `.env.example` é o template — copie para `.env` e preencha. Valores no ambi
 | `/play <busca\|URL>` (`/p`) | membros | Resolve, baixa e toca/enfileira. Aceita links `youtube.com/watch`, `youtu.be`, `shorts`, `music.youtube.com` e playlists (até 25 faixas, primeira página) |
 | `/queue`, `/fila` | membros | Painel na visão de fila |
 | `/now`, `/agora` | membros | Reabre/atualiza o painel |
-| `/skip` | admins | Pula a faixa (e já começa a próxima tocando, mesmo se estava pausado) |
-| `/pause`, `/resume` | admins | Pausa/continua; `/resume` também religa o worker após falha de join |
-| `/stop` | admins | Para, limpa a fila e sai da call |
-| `/seek <segundos>` | admins | Salta ±segundos (negativo volta) |
+| `/skip` | membros | Pula a faixa (e já começa a próxima tocando, mesmo se estava pausado) |
+| `/pause`, `/resume` | membros | Pausa/continua; `/resume` também religa o worker após falha de join |
+| `/stop` | membros | Para, limpa a fila e sai da call |
+| `/seek <segundos>` | membros | Salta ±segundos (negativo volta) |
 | `/start`, `/help` | todos | Ajuda |
 
-Botões do painel (só ícones, validados como admin no clique; callbacks `mb:<geração>:<ação>`):
+Botões do painel (só ícones, utilizáveis por qualquer membro; callbacks `mb:<geração>:<ação>`):
 
 ```text
 [⏪] [⏸/▶] [⏩] [⏭]     seek -30s · pausa/continua · seek +30s · pular
@@ -123,7 +123,7 @@ Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTA
 - **Demora pra tocar:** compare os timestamps de `downloading` → `track prepared` → `joined` → `playback started`. Download lento = rede/CDN; join lento = ICE/rede (veja tentativas); pós-join lento = produtor.
 - **Áudio “de lata”/falhado:** CPU disputada ou perda de pacotes no caminho até o SFU. Teste cabo vs Wi-Fi, outra rede/VPS e o modo RTMP como contraste.
 - **“voice chat already active in WebRTC mode” (RTMP):** encerre a VC atual e não abra outra — no RTMP quem cria a chamada é o bot.
-- **Botões dizem “apenas admins”:** promova o **bot** a admin (ele precisa ler admins e apagar mensagens).
+- **Botão sem resposta:** clique em painel antigo é ignorado (use `/now`); a permissão de apagar mensagens do bot só afeta a limpeza de comando/status.
 - **Quota TypeTube (429):** plano gratuito = 750/dia e 20/min; veja `@TypeTubeBot`. Playlists resolvem as faixas sob demanda para não estourar de uma vez.
 - **Login travado:** rode no terminal interativo na primeira vez (código/senha são prompts).
 

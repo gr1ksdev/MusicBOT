@@ -1,6 +1,13 @@
-// Package music adapts the TypeTube-Go SDK to the player's Preparer
-// interface: resolve a query/URL, pick a stream suitable for a voice chat,
-// download it completely to disk and validate/cache the result.
+// Package music adapts the music providers to the player's Preparer
+// interface: resolve a query/URL, download the track completely to disk
+// and validate/cache the result.
+//
+// Provider order (product decision): FallenAPI is primary — it resolves
+// Spotify/Apple Music/SoundCloud/etc. links and downloads tracks
+// (including YouTube ones). TypeTube is the complement/reserve: it does
+// text search (FallenAPI has none) and takes over when FallenAPI fails
+// recoverably (quota/429, 5xx, timeout, network, t.me CDN link) or is
+// not configured.
 package music
 
 import (
@@ -25,14 +32,24 @@ import (
 	"musicbot/internal/stream"
 )
 
-// Service implements player.Preparer on top of TypeTube-Go.
+const (
+	SourceFallen   = "fallen"
+	SourceTypeTube = "typetube"
+)
+
+// Service implements player.Preparer: FallenAPI primary, TypeTube reserve.
 type Service struct {
 	client      *typetube.TypeTubeClient
+	fallen      *FallenClient
 	cacheDir    string
 	ffprobePath string
 	workers     int
 	chunkSize   int64
 	logger      *slog.Logger
+
+	// Test hooks for the reserve provider (nil = real TypeTube calls).
+	resolveReserve  func(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error)
+	downloadReserve func(ctx context.Context, src *player.QueueEntry, partPath string) error
 }
 
 func NewService(client *typetube.TypeTubeClient, cacheDir, ffprobePath string, workers int, logger *slog.Logger) *Service {
@@ -55,21 +72,107 @@ func NewService(client *typetube.TypeTubeClient, cacheDir, ffprobePath string, w
 	}
 }
 
+// WithFallen enables the FallenAPI as primary provider. A nil or
+// unconfigured client leaves TypeTube working alone.
+func (s *Service) WithFallen(c *FallenClient) *Service {
+	s.fallen = c
+	if c.Configured() {
+		s.logger.Info("FallenAPI ativa como provedor principal (TypeTube é a reserva)", "base_url", c.BaseURL())
+	} else {
+		s.logger.Warn("FallenAPI desligada (FALLEN_API_KEY não definida): usando só TypeTube")
+	}
+	return s
+}
+
+// FallenConfigured reports whether the primary provider is enabled.
+func (s *Service) FallenConfigured() bool { return s.fallen.Configured() }
+
 // Quota proxies the TypeTube quota endpoint (diagnostics/-check).
 func (s *Service) Quota() (map[string]any, error) {
 	return s.client.Quota()
 }
 
 // Resolve turns user input into one or more queue entries (a playlist URL
-// expands to many). Text searches default to YouTube Music; URLs are
-// auto-detected by TypeTube, with youtube.com/youtu.be/shorts links
-// normalized to music.youtube.com (the plain-YouTube pipeline rejects
-// many music IDs upstream).
+// expands to many). Links from FallenAPI platforms (Spotify, Apple
+// Music, SoundCloud, ...) resolve through FallenAPI first, falling back
+// to TypeTube on recoverable failures. Text searches and YouTube links
+// resolve through TypeTube (FallenAPI has no text search); their
+// download still tries FallenAPI first in Prepare.
 func (s *Service) Resolve(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
-	return s.resolveEntries(ctx, input, requestedByName, requestedByID)
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return nil, fmt.Errorf("input vazio")
+	}
+	if s.fallen.Configured() && IsFallenPlatformURL(input) {
+		entries, err := s.resolveFallenEntries(ctx, input, requestedByName, requestedByID)
+		if err == nil {
+			return entries, nil
+		}
+		if !IsRecoverableFallenError(err) {
+			return nil, err
+		}
+		s.logger.Warn("FallenAPI falhou ao resolver link; usando TypeTube (reserva)", "error", err)
+	}
+	return s.resolveTypeTubeEntries(ctx, input, requestedByName, requestedByID)
 }
 
-func (s *Service) resolveEntries(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
+// resolveFallenEntries expands a platform link via FallenAPI
+// /api/get_url. Album/playlist links become many entries (capped like
+// TypeTube playlists); downloads happen lazily in Prepare.
+func (s *Service) resolveFallenEntries(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
+	tracks, err := s.fallen.ResolveURL(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]*player.QueueEntry, 0, len(tracks))
+	for _, tr := range tracks {
+		if len(entries) >= maxPlaylistEntries {
+			break
+		}
+		entryInput := input
+		if len(tracks) > 1 {
+			// Playlist/album: each entry carries its own track URL so
+			// the reserve provider can resolve it individually.
+			entryInput = tr.URL
+		}
+		entries = append(entries, &player.QueueEntry{
+			Input:            entryInput,
+			Title:            tr.Title,
+			RequestedByName:  requestedByName,
+			RequestedByID:    requestedByID,
+			DurationEstimate: tr.Duration,
+			MimeType:         "audio/mpeg",
+			CacheKey:         fallenCacheKey(tr),
+			WebpageURL:       tr.URL,
+			ThumbnailURL:     tr.Thumbnail,
+			Artist:           tr.Artist,
+			Source:           SourceFallen,
+			SourceURL:        tr.URL,
+		})
+	}
+	if len(entries) == 0 {
+		return nil, &FallenError{Op: "get_url", msg: "nenhuma faixa retornada para o link"}
+	}
+	return entries, nil
+}
+
+func fallenCacheKey(tr FallenTrack) string {
+	seed := "fallen|" + tr.URL
+	if tr.ID != "" {
+		seed += "|" + tr.ID
+	}
+	sum := sha256.Sum256([]byte(seed))
+	return hex.EncodeToString(sum[:16])
+}
+
+// resolveTypeTubeEntries is the reserve/search path: text searches
+// default to YouTube Music; URLs are auto-detected by TypeTube, with
+// youtube.com/youtu.be/shorts links normalized to music.youtube.com
+// (the plain-YouTube pipeline rejects many music IDs upstream).
+func (s *Service) resolveTypeTubeEntries(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
+	if s.resolveReserve != nil {
+		return s.resolveReserve(ctx, input, requestedByName, requestedByID)
+	}
 	_ = ctx // TypeTube-Go calls are synchronous; ctx is checked by callers.
 	input = strings.TrimSpace(input)
 	if input == "" {
@@ -124,7 +227,9 @@ func (s *Service) resolveEntries(ctx context.Context, input, requestedByName str
 		WebpageURL:       webpageURLFrom(res.Data, input),
 		ThumbnailURL:     thumbnailURLFrom(res.Data),
 		Artist:           artistFrom(res.Data),
+		Source:           SourceTypeTube,
 	}
+	entry.SourceURL = entry.WebpageURL
 	return []*player.QueueEntry{entry}, nil
 }
 
@@ -222,6 +327,8 @@ func playlistEntries(data map[string]any, input, requestedByName string, request
 			WebpageURL:       webpageURLFrom(m, entryURL),
 			ThumbnailURL:     thumbnailURLFrom(m),
 			Artist:           artistFrom(m),
+			Source:           SourceTypeTube,
+			SourceURL:        entryURL,
 		})
 	}
 	if len(entries) == 0 {
@@ -232,94 +339,161 @@ func playlistEntries(data map[string]any, input, requestedByName string, request
 
 // Prepare downloads (or reuses from cache) the entry's audio file and
 // validates it with ffprobe when available.
+//
+// Download order: FallenAPI first (when configured and the entry has a
+// track URL), TypeTube as reserve on recoverable Fallen failures. Cache
+// files are per-provider — Fallen files get a "-fallen.mp3" suffix so
+// they never collide with a TypeTube Opus file of the same track, and
+// legacy TypeTube cache names are preserved.
 func (s *Service) Prepare(ctx context.Context, entry *player.QueueEntry) (*player.PreparedTrack, error) {
 	if err := os.MkdirAll(s.cacheDir, 0o755); err != nil {
 		return nil, err
 	}
-
-	// Playlist entries carry no stream URL at enqueue time; resolve the
-	// single track lazily now (spreading quota calls over playback).
-	src := entry
-	if src.StreamURL == "" {
-		resolved, rerr := s.resolveEntries(ctx, src.Input, src.RequestedByName, src.RequestedByID)
-		if rerr != nil {
-			return nil, fmt.Errorf("resolver faixa: %w", rerr)
-		}
-		var one *player.QueueEntry
-		for _, e := range resolved {
-			if e.StreamURL != "" {
-				one = e
-				break
-			}
-		}
-		if one == nil {
-			if len(resolved) == 0 {
-				return nil, fmt.Errorf("stream não encontrado para %q", entry.Title)
-			}
-			one = resolved[0]
-		}
-		if one.StreamURL == "" {
-			return nil, fmt.Errorf("stream não encontrado para %q", entry.Title)
-		}
-		cpy := *entry
-		cpy.StreamURL = one.StreamURL
-		cpy.MimeType = one.MimeType
-		if cpy.ThumbnailURL == "" {
-			cpy.ThumbnailURL = one.ThumbnailURL
-		}
-		if cpy.Artist == "" {
-			cpy.Artist = one.Artist
-		}
-		if cpy.WebpageURL == "" {
-			cpy.WebpageURL = one.WebpageURL
-		}
-		if cpy.DurationEstimate == 0 {
-			cpy.DurationEstimate = one.DurationEstimate
-		}
-		src = &cpy
+	cpy := *entry
+	src := &cpy
+	if src.CacheKey == "" {
+		src.CacheKey = cacheKeyFor(src.Input, nil)
 	}
 
-	ext := extFromMime(src.MimeType)
-	finalPath := filepath.Join(s.cacheDir, src.CacheKey+ext)
+	fallenPath := filepath.Join(s.cacheDir, src.CacheKey+"-fallen.mp3")
+	trackURL := fallenTrackURL(src)
+	fallenEnabled := s.fallen.Configured() && trackURL != ""
 
-	if st, err := os.Stat(finalPath); err == nil && st.Size() > 0 {
-		if probe, perr := stream.ProbeFile(ctx, s.ffprobePath, finalPath); perr == nil && probe.Duration > 0 {
-			return preparedFrom(src, finalPath, probe.Duration), nil
+	// Cache first (either provider's file avoids spending quota).
+	if fallenEnabled {
+		if prepared, ok := s.cachedPrepared(ctx, src, fallenPath, SourceFallen, "audio/mpeg"); ok {
+			return prepared, nil
 		}
-		// Corrupt/incomplete cache entry: re-download.
-		_ = os.Remove(finalPath)
+	}
+	for _, cand := range s.typeTubeCacheCandidates(src) {
+		if prepared, ok := s.cachedPrepared(ctx, src, cand.path, SourceTypeTube, cand.mime); ok {
+			return prepared, nil
+		}
 	}
 
+	var fallenErr error
+	if fallenEnabled {
+		prepared, err := s.downloadAndCache(ctx, src, fallenPath, SourceFallen, "audio/mpeg", func(partPath string) error {
+			return s.fallen.DownloadTrack(ctx, trackURL, partPath)
+		})
+		if err == nil {
+			return prepared, nil
+		}
+		if !IsRecoverableFallenError(err) {
+			return nil, err
+		}
+		fallenErr = err
+		s.logger.Warn("FallenAPI falhou no download; usando TypeTube (reserva)", "title", src.Title, "error", err)
+	}
+
+	// Reserve: resolve the stream lazily (playlist/Fallen entries carry
+	// no TypeTube stream URL) and download through TypeTube.
+	if err := s.ensureTypeTubeStream(ctx, src); err != nil {
+		if fallenErr != nil {
+			return nil, fmt.Errorf("FallenAPI falhou (%v) e reserva TypeTube também: %w", fallenErr, err)
+		}
+		return nil, err
+	}
+	finalPath := filepath.Join(s.cacheDir, src.CacheKey+extFromMime(src.MimeType))
+	prepared, err := s.downloadAndCache(ctx, src, finalPath, SourceTypeTube, src.MimeType, func(partPath string) error {
+		return s.downloadTypeTube(ctx, src, partPath)
+	})
+	if err != nil {
+		if fallenErr != nil {
+			return nil, fmt.Errorf("FallenAPI falhou (%v) e reserva TypeTube também: %w", fallenErr, err)
+		}
+		return nil, err
+	}
+	return prepared, nil
+}
+
+// fallenTrackURL picks the URL handed to FallenAPI /api/track.
+func fallenTrackURL(src *player.QueueEntry) string {
+	for _, cand := range []string{src.SourceURL, src.WebpageURL, src.Input} {
+		cand = strings.TrimSpace(cand)
+		if isURL(cand) && !looksLikeMediaFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+type cacheCandidate struct {
+	path string
+	mime string
+}
+
+func (s *Service) typeTubeCacheCandidates(src *player.QueueEntry) []cacheCandidate {
+	if src.MimeType != "" && src.Source != SourceFallen {
+		return []cacheCandidate{{filepath.Join(s.cacheDir, src.CacheKey+extFromMime(src.MimeType)), src.MimeType}}
+	}
+	// Mime unknown until the reserve resolves the track; probe the
+	// extensions TypeTube downloads have used.
+	var out []cacheCandidate
+	for _, e := range []struct{ ext, mime string }{
+		{".webm", "audio/webm; codecs=opus"},
+		{".m4a", "audio/mp4"},
+		{".mp3", "audio/mpeg"},
+		{".ogg", "audio/ogg"},
+		{".audio", ""},
+	} {
+		out = append(out, cacheCandidate{filepath.Join(s.cacheDir, src.CacheKey+e.ext), e.mime})
+	}
+	return out
+}
+
+// cachedPrepared returns a PreparedTrack when path holds a valid cached
+// file; corrupt entries are removed so the download path re-fetches.
+func (s *Service) cachedPrepared(ctx context.Context, src *player.QueueEntry, path, source, mime string) (*player.PreparedTrack, bool) {
+	st, err := os.Stat(path)
+	if err != nil || st.Size() <= 0 {
+		return nil, false
+	}
+	probe, perr := stream.ProbeFile(ctx, s.ffprobePath, path)
+	if perr == nil && probe.Duration > 0 {
+		return preparedFrom(src, path, probe.Duration, source, mime), true
+	}
+	if errors.Is(perr, stream.ErrProbeUnavailable) && src.DurationEstimate > 0 {
+		return preparedFrom(src, path, src.DurationEstimate, source, mime), true
+	}
+	_ = os.Remove(path)
+	return nil, false
+}
+
+// downloadAndCache runs download into finalPath+".part", validates with
+// ffprobe and renames into the cache. A Fallen file that fails probing
+// is reported as recoverable so the reserve provider gets its chance.
+func (s *Service) downloadAndCache(ctx context.Context, src *player.QueueEntry, finalPath, source, mime string, download func(partPath string) error) (*player.PreparedTrack, error) {
 	partPath := finalPath + ".part"
 	_ = os.Remove(partPath)
-	lastPct := -1
-	onProgress := func(p typetube.DownloadProgress) {
-		pct := int(p.Percent)
-		if pct >= lastPct+10 || pct >= 100 {
-			lastPct = pct
-			s.logger.Info("downloading track", "title", entry.Title, "percent", pct, "speed_kbps", int(p.SpeedBps/1024))
+	if err := download(partPath); err != nil {
+		_ = os.Remove(partPath)
+		return nil, err
+	}
+	if st, err := os.Stat(partPath); err != nil || st.Size() <= 0 {
+		_ = os.Remove(partPath)
+		if source == SourceFallen {
+			return nil, &FallenError{Op: "download", Recoverable: true, msg: "arquivo vazio"}
 		}
-	}
-	res, err := typetube.DownloadStreamURL(src.StreamURL, "downloading", partPath, s.workers, s.chunkSize, onProgress)
-	if err != nil {
-		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("download TypeTube falhou: %w", err)
-	}
-	if res == nil || res.Size <= 0 {
-		_ = os.Remove(partPath)
-		return nil, fmt.Errorf("download TypeTube retornou arquivo vazio para %q", entry.Title)
+		return nil, fmt.Errorf("download retornou arquivo vazio para %q", src.Title)
 	}
 
 	probe, perr := stream.ProbeFile(ctx, s.ffprobePath, partPath)
 	if perr != nil && !errors.Is(perr, stream.ErrProbeUnavailable) {
 		_ = os.Remove(partPath)
+		if source == SourceFallen {
+			return nil, &FallenError{Op: "download", Recoverable: true, msg: "arquivo baixado inválido"}
+		}
 		return nil, fmt.Errorf("arquivo baixado inválido: %w", perr)
 	}
 	duration := src.DurationEstimate
 	if perr == nil {
 		if probe.Duration <= 0 {
 			_ = os.Remove(partPath)
-			return nil, fmt.Errorf("arquivo baixado sem duração válida: %q", entry.Title)
+			if source == SourceFallen {
+				return nil, &FallenError{Op: "download", Recoverable: true, msg: "arquivo sem duração válida"}
+			}
+			return nil, fmt.Errorf("arquivo baixado sem duração válida: %q", src.Title)
 		}
 		duration = probe.Duration
 	} else {
@@ -330,19 +504,83 @@ func (s *Service) Prepare(ctx context.Context, entry *player.QueueEntry) (*playe
 		// Cross-device or racing cache writes: fall back to copy semantics.
 		if rmErr := os.Remove(finalPath); rmErr == nil {
 			if err2 := os.Rename(partPath, finalPath); err2 == nil {
-				return preparedFrom(src, finalPath, duration), nil
+				return preparedFrom(src, finalPath, duration, source, mime), nil
 			}
 		}
 		return nil, fmt.Errorf("mover cache: %w", err)
 	}
-	return preparedFrom(src, finalPath, duration), nil
+	s.logger.Info("track downloaded", "title", src.Title, "provider", source)
+	return preparedFrom(src, finalPath, duration, source, mime), nil
 }
 
-func preparedFrom(entry *player.QueueEntry, path string, duration time.Duration) *player.PreparedTrack {
+// ensureTypeTubeStream resolves the reserve stream URL lazily, spreading
+// TypeTube quota calls over playback time.
+func (s *Service) ensureTypeTubeStream(ctx context.Context, src *player.QueueEntry) error {
+	if src.StreamURL != "" {
+		return nil
+	}
+	input := src.Input
+	if src.Source == SourceFallen && src.SourceURL != "" {
+		input = src.SourceURL
+	}
+	resolved, err := s.resolveTypeTubeEntries(ctx, input, src.RequestedByName, src.RequestedByID)
+	if err != nil {
+		return fmt.Errorf("resolver faixa na reserva TypeTube: %w", err)
+	}
+	var one *player.QueueEntry
+	for _, e := range resolved {
+		if e.StreamURL != "" {
+			one = e
+			break
+		}
+	}
+	if one == nil {
+		return fmt.Errorf("stream não encontrado para %q", src.Title)
+	}
+	src.StreamURL = one.StreamURL
+	src.MimeType = one.MimeType
+	if src.ThumbnailURL == "" {
+		src.ThumbnailURL = one.ThumbnailURL
+	}
+	if src.Artist == "" {
+		src.Artist = one.Artist
+	}
+	if src.WebpageURL == "" {
+		src.WebpageURL = one.WebpageURL
+	}
+	if src.DurationEstimate == 0 {
+		src.DurationEstimate = one.DurationEstimate
+	}
+	return nil
+}
+
+func (s *Service) downloadTypeTube(ctx context.Context, src *player.QueueEntry, partPath string) error {
+	if s.downloadReserve != nil {
+		return s.downloadReserve(ctx, src, partPath)
+	}
+	lastPct := -1
+	onProgress := func(p typetube.DownloadProgress) {
+		pct := int(p.Percent)
+		if pct >= lastPct+10 || pct >= 100 {
+			lastPct = pct
+			s.logger.Info("downloading track", "title", src.Title, "provider", SourceTypeTube, "percent", pct, "speed_kbps", int(p.SpeedBps/1024))
+		}
+	}
+	res, err := typetube.DownloadStreamURL(src.StreamURL, "downloading", partPath, s.workers, s.chunkSize, onProgress)
+	if err != nil {
+		return fmt.Errorf("download TypeTube falhou: %w", err)
+	}
+	if res == nil || res.Size <= 0 {
+		return fmt.Errorf("download TypeTube retornou arquivo vazio para %q", src.Title)
+	}
+	return nil
+}
+
+func preparedFrom(entry *player.QueueEntry, path string, duration time.Duration, source, mime string) *player.PreparedTrack {
 	return &player.PreparedTrack{
 		Title:           entry.Title,
 		FilePath:        path,
-		MimeType:        entry.MimeType,
+		MimeType:        mime,
 		Duration:        duration,
 		RequestedByName: entry.RequestedByName,
 		Input:           entry.Input,
@@ -350,6 +588,7 @@ func preparedFrom(entry *player.QueueEntry, path string, duration time.Duration)
 		ThumbnailURL:    entry.ThumbnailURL,
 		Artist:          entry.Artist,
 		CacheKey:        entry.CacheKey,
+		Source:          source,
 	}
 }
 

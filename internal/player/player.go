@@ -52,6 +52,13 @@ type QueueEntry struct {
 	WebpageURL       string
 	ThumbnailURL     string
 	Artist           string
+	// Source is the provider that resolved the entry ("fallen" or
+	// "typetube"); empty means legacy/TypeTube. The actual download may
+	// still come from the reserve provider — see PreparedTrack.Source.
+	Source string
+	// SourceURL is the provider's track page URL, used to download the
+	// track through the primary provider (FallenAPI /api/track).
+	SourceURL string
 
 	// Media is retained by resolver implementations only if needed; the
 	// player itself works with the fields above. Kept unexported semantics:
@@ -70,6 +77,9 @@ type PreparedTrack struct {
 	ThumbnailURL    string
 	Artist          string
 	CacheKey        string
+	// Source is the provider whose file is actually on disk
+	// ("fallen" or "typetube").
+	Source string
 }
 
 // Preparer resolves user input to queue entries and downloads files.

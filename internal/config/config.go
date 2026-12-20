@@ -19,19 +19,25 @@ type Config struct {
 	TypeTubeAPIKey    string
 	TypeTubeTransport string
 	TypeTubeTimeoutMs int
-	TelegramAppID     int
-	TelegramAppHash   string
-	AssistantMode     string // "gotd", "rtmp" or "dryrun"
-	Mode              string // "polling" (default) or "webhook" (update delivery)
-	AppURL            string // public base URL in webhook mode (https://...)
-	Port              int    // internal listen port in webhook mode
-	AssistantSession  string
-	AssistantPhone    string // optional; prompted at first login when empty
-	CacheDir          string
-	FFmpegPath        string
-	FFprobePath       string
-	OpusBitrate       string
-	DownloadWorkers   int
+	// FallenAPI is the primary download/resolve provider when a key is
+	// set; empty key disables it and TypeTube works alone (search +
+	// reserve). Keys come from @FallenApiBot (/apikey).
+	FallenAPIKey     string
+	FallenAPIURL     string
+	FallenTimeoutMs  int
+	TelegramAppID    int
+	TelegramAppHash  string
+	AssistantMode    string // "gotd", "rtmp" or "dryrun"
+	Mode             string // "polling" (default) or "webhook" (update delivery)
+	AppURL           string // public base URL in webhook mode (https://...)
+	Port             int    // internal listen port in webhook mode
+	AssistantSession string
+	AssistantPhone   string // optional; prompted at first login when empty
+	CacheDir         string
+	FFmpegPath       string
+	FFprobePath      string
+	OpusBitrate      string
+	DownloadWorkers  int
 }
 
 func Load() (*Config, error) {
@@ -41,6 +47,8 @@ func Load() (*Config, error) {
 		TelegramBotToken:  strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
 		TypeTubeAPIKey:    strings.TrimSpace(os.Getenv("TYPETUBE_API_KEY")),
 		TypeTubeTransport: strings.ToLower(envOr("TYPETUBE_TRANSPORT", "rest")),
+		FallenAPIKey:      strings.TrimSpace(os.Getenv("FALLEN_API_KEY")),
+		FallenAPIURL:      strings.TrimRight(envOr("FALLEN_API_URL", "https://beta.fallenapi.fun"), "/"),
 		TelegramAppHash:   strings.TrimSpace(firstEnv("TELEGRAM_APP_HASH", "APP_HASH")),
 		AssistantMode:     strings.ToLower(strings.TrimSpace(os.Getenv("ASSISTANT_MODE"))),
 		AssistantSession:  envOr("ASSISTANT_SESSION_FILE", "data/session.json"),
@@ -55,6 +63,16 @@ func Load() (*Config, error) {
 	cfg.TypeTubeTimeoutMs, err = envInt("TYPETUBE_TIMEOUT_MS", 30_000)
 	if err != nil {
 		return nil, err
+	}
+	cfg.FallenTimeoutMs, err = envInt("FALLEN_TIMEOUT_MS", 30_000)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.FallenTimeoutMs <= 0 {
+		return nil, fmt.Errorf("FALLEN_TIMEOUT_MS deve ser positivo, recebido %d", cfg.FallenTimeoutMs)
+	}
+	if parsed, perr := url.Parse(cfg.FallenAPIURL); perr != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return nil, fmt.Errorf("FALLEN_API_URL deve ser uma URL http(s) válida, recebido %q", cfg.FallenAPIURL)
 	}
 	cfg.DownloadWorkers, err = envInt("DOWNLOAD_WORKERS", 6)
 	if err != nil {

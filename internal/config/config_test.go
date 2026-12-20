@@ -57,6 +57,46 @@ func TestLoadWebhookRequiresHTTPSAppURL(t *testing.T) {
 	}
 }
 
+func TestLoadFallenDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("FALLEN_API_KEY", "")
+	t.Setenv("FALLEN_API_URL", "")
+	t.Setenv("FALLEN_TIMEOUT_MS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FallenAPIKey != "" {
+		t.Errorf("FallenAPIKey = %q, want empty (desligada)", cfg.FallenAPIKey)
+	}
+	if cfg.FallenAPIURL != "https://beta.fallenapi.fun" {
+		t.Errorf("FallenAPIURL = %q, want default", cfg.FallenAPIURL)
+	}
+	if cfg.FallenTimeoutMs != 30_000 {
+		t.Errorf("FallenTimeoutMs = %d, want 30000", cfg.FallenTimeoutMs)
+	}
+
+	t.Setenv("FALLEN_API_KEY", "abc")
+	t.Setenv("FALLEN_API_URL", "https://fallen.example.com/")
+	t.Setenv("FALLEN_TIMEOUT_MS", "15000")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.FallenAPIKey != "abc" || cfg.FallenAPIURL != "https://fallen.example.com" || cfg.FallenTimeoutMs != 15_000 {
+		t.Errorf("fallen cfg = %q %q %d", cfg.FallenAPIKey, cfg.FallenAPIURL, cfg.FallenTimeoutMs)
+	}
+
+	t.Setenv("FALLEN_API_URL", "não-é-url")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for invalid FALLEN_API_URL")
+	}
+	t.Setenv("FALLEN_API_URL", "https://beta.fallenapi.fun")
+	t.Setenv("FALLEN_TIMEOUT_MS", "0")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for non-positive FALLEN_TIMEOUT_MS")
+	}
+}
+
 func TestGenerateWebhookSecret(t *testing.T) {
 	a, err := GenerateWebhookSecret()
 	if err != nil {

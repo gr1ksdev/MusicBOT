@@ -4,14 +4,16 @@ Bot de grupo do Telegram que toca música no **voice chat** usando:
 
 - **[gotgbot](https://github.com/PaulSonOfLars/gotgbot)** — comandos e botões (Bot API);
 - **[gotd](https://github.com/gotd/td)** — conexão MTProto de uma **conta de usuário assistente** que entra na chamada;
-- **[TypeTube-Go](https://github.com/playeon/TypeTube-Go)** — busca/resolução/download em 18 plataformas;
+- **[FallenAPI](https://t.me/FallenApiBot)** — provedor **principal** (opcional, com chave): resolve links Spotify/Apple Music/SoundCloud/JioSaavn/Deezer/Tidal/etc. e baixa as faixas, inclusive do YouTube;
+- **[TypeTube-Go](https://github.com/playeon/TypeTube-Go)** — complemento/reserva: busca por texto e fallback quando a Fallen falha (quota/429, 5xx, timeout) ou não está configurada;
 - **ffmpeg/libopus** — conversão local para Opus 48 kHz estéreo, frames de 20 ms.
 
 ## Como funciona o áudio (sem “falhar” no meio)
 
 ```text
 /play blinding lights
-  → TypeTube resolve (YouTube Music por padrão p/ texto; URL = auto-detect)
+  → Fallen resolve links Spotify/Apple/SoundCloud/etc.; texto/YouTube resolve na TypeTube
+  → download tenta a Fallen primeiro; se ela falhar (quota/429/5xx/timeout), cai pra TypeTube
   → baixa o arquivo de áudio COMPLETO p/ cache local (nunca stream direto da URL)
   → ffprobe valida codec/duração
   → ffmpeg local produz frames Opus (stream-copy do melhor Opus disponível
@@ -29,14 +31,14 @@ A fila é resolvida (metadados) já no pedido, mas o **download da próxima só 
 │   Bot (gotgbot): painel com thumb + título clicável e botões só de ícones
 │        [⏪][⏸/▶][⏩][⏭]  [📃][🔁][⏹]
 │   Assistente (gotd, conta de usuário): entra na chamada e transmite
-└─ TypeTube-Go: resolve + baixa arquivo → cache local
+└─ FallenAPI (principal) + TypeTube-Go (busca/reserva): resolve + baixa arquivo → cache local
 ```
 
 ## Comandos
 
 | Comando | Quem pode | O que faz |
 |---|---|---|
-| `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`) e playlists (expande até 25 faixas). Status Searching/Converting durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
+| `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`), links Spotify/Apple Music/SoundCloud/etc. (via FallenAPI) e playlists/álbuns (expande até 25 faixas). Status Searching/Converting durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
 | `/queue` / `/fila` | Membros | Abre o painel na visão de fila |
 | `/now` / `/agora` | Membros | Reabre/atualiza o painel da faixa atual |
 | `/skip` | Membros | Pula a faixa atual |
@@ -51,7 +53,7 @@ Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pu
 1. **Bot do Telegram** — fale com [@BotFather](https://t.me/BotFather), `/newbot`, guarde o token.
    - Adicione o bot ao supergrupo. **Promova-o a admin** apenas para ele poder apagar a mensagem de comando/status (o controle da reprodução é de qualquer membro, sem essa permissão).
    - Opcional no BotFather: `/setprivacy` → *Disable* (não é obrigatório para comandos/botões).
-2. **API key da TypeTube** — grátis pelo [@TypeTubeBot](https://t.me/TypeTubeBot) no Telegram.
+2. **API key da FallenAPI** (principal, opcional mas recomendada) — pelo [@FallenApiBot](https://t.me/FallenApiBot), comando `/apikey`; e **API key da TypeTube** (busca/reserva) — grátis pelo [@TypeTubeBot](https://t.me/TypeTubeBot). Sem a chave da Fallen, o bot usa só a TypeTube.
 3. **Conta assistente dedicada** (não use sua conta principal):
    - crie `api_id`/`api_hash` em [my.telegram.org](https://my.telegram.org);
    - entre com essa conta no supergrupo de teste (manualmente, pelo app);
@@ -63,7 +65,7 @@ Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pu
 ```bash
 cp .env.example .env   # preencha os valores
 go build -o musicbot ./cmd/bot
-./musicbot -check      # valida token, quota TypeTube, ffmpeg/ffprobe
+./musicbot -check      # valida token, Fallen configurada, quota TypeTube, ffmpeg/ffprobe
 ./musicbot             # primeira vez: login por telefone — digite o número da conta
                        # assistente, o código recebido e a senha 2FA (oculta)
 ```
@@ -86,7 +88,10 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Token do BotFather |
-| `TYPETUBE_API_KEY` | — | Chave TypeTube |
+| `FALLEN_API_KEY` | — | Chave FallenAPI (@FallenApiBot `/apikey`); vazia = Fallen desligada, só TypeTube |
+| `FALLEN_API_URL` | `https://beta.fallenapi.fun` | Base da FallenAPI |
+| `FALLEN_TIMEOUT_MS` | `30000` | Timeout das chamadas FallenAPI/download |
+| `TYPETUBE_API_KEY` | — | Chave TypeTube (busca por texto + reserva) |
 | `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
 | `ASSISTANT_MODE` | auto | `gotd` (WebRTC, VC interativa), `rtmp` (ffmpeg via chave de transmissão, só ouvintes) ou `dryrun` (sem áudio) |
 | `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
@@ -141,7 +146,7 @@ cmd/bot/main.go          wiring, -check, sinais, polling/webhook
 internal/config          .env/ambiente (MODE, APP_URL, PORT, modos do assistente)
 internal/bot             gotgbot: comandos, botões, painel com thumb, permissões, anti-flood
 internal/player          fila por chat, estados, ritmo RTP, seek/pause/skip, keep-alive
-internal/music           adaptador TypeTube: resolve, playlists/links, escolhe stream, baixa, cache
+internal/music           provedores: FallenAPI principal (fallen.go) + TypeTube busca/reserva, cache por provedor
 internal/stream          ffprobe + ffmpeg → frames Opus (demuxer Ogg)
 internal/assistant       gotd: login por telefone+código+2FA, join com retry/WriteAudio, publicador RTMP; modo dryrun
 ```
@@ -163,6 +168,7 @@ Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com
 - **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call (keep-alive). Se persistir, teste outra rede/VPS ou o modo RTMP.
 - **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.
 - **ffmpeg sem libopus** — erro ao iniciar; instale um ffmpeg completo ou use o Docker.
+- **Quota/429 da FallenAPI** — o download/resolve cai automaticamente pra TypeTube (reserva); veja seu plano no `@FallenApiBot`.
 - **Quota/429 da TypeTube** — veja o plano em `@TypeTubeBot`; o bot mostra o erro no painel.
 - **Login do assistente travado esperando código/senha** — rode o bot num terminal interativo (não como serviço destacado) na primeira vez; depois que a sessão for salva, pode rodar em background/Docker.
 - **Código de login não chega** — confira o número (formato `+55...`), olhe as outras sessões do Telegram (o código costuma ir para lá primeiro) e digite `resend` no prompt após o timeout.

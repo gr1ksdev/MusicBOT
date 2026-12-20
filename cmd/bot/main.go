@@ -1,7 +1,9 @@
 // MusicBot: Telegram group voice-chat music bot.
 //
 //   - gotgbot (Bot API) receives commands and inline-button clicks.
-//   - TypeTube-Go resolves/searches and downloads audio.
+//   - FallenAPI (when FALLEN_API_KEY is set) is the primary provider:
+//     resolves Spotify/Apple/SoundCloud/etc. links and downloads tracks.
+//     TypeTube-Go does text search and is the reserve provider.
 //   - A dedicated assistant user account connected with gotd (MTProto)
 //     joins the voice chat and speaks.
 //
@@ -110,6 +112,15 @@ func runCheck(cfg *config.Config, logger *slog.Logger) int {
 		}
 	}
 
+	// FallenAPI (primary provider, optional). No health endpoint is
+	// known, so -check only reports configuration — it never spends
+	// quota nor prints the key.
+	if cfg.FallenAPIKey == "" {
+		fmt.Println("WARN FallenAPI não configurada (FALLEN_API_KEY vazia; pegue uma com @FallenApiBot /apikey): usando só TypeTube")
+	} else {
+		report(true, "FallenAPI configurada como provedor principal (base=%s timeout=%dms; chave não exibida)", cfg.FallenAPIURL, cfg.FallenTimeoutMs)
+	}
+
 	// Local tools.
 	if path, err := exec.LookPath(cfg.FFmpegPath); err != nil {
 		report(false, "ffmpeg não encontrado (FFMPEG_PATH=%q): %v", cfg.FFmpegPath, err)
@@ -175,7 +186,8 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	})
 	defer ttClient.Close()
 
-	musicSvc := music.NewService(ttClient, cfg.CacheDir, cfg.FFprobePath, cfg.DownloadWorkers, logger)
+	musicSvc := music.NewService(ttClient, cfg.CacheDir, cfg.FFprobePath, cfg.DownloadWorkers, logger).
+		WithFallen(music.NewFallenClient(cfg.FallenAPIURL, cfg.FallenAPIKey, time.Duration(cfg.FallenTimeoutMs)*time.Millisecond))
 	producer := stream.NewFFmpegProducer(cfg.FFmpegPath, cfg.FFprobePath, cfg.OpusBitrate)
 	silence := stream.SilenceFrame(context.Background(), cfg.FFmpegPath)
 

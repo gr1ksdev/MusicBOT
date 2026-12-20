@@ -50,7 +50,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 		t.Fatalf("first block = %v, want photo cover first", types)
 	}
 	joined := strings.Join(types, ",")
-	for _, want := range []string{"heading", "divider", "details", "footer"} {
+	for _, want := range []string{"heading", "divider", "details"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("blocks %v missing %s", types, want)
 		}
@@ -74,8 +74,8 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"type":"photo"`, "Mágica", "Calcinha Preta", "1:42 / 4:30",
-		"Pedido por Gabriel", "Fonte: YouTube", "A seguir",
-		"controls playnow -100123 7", "controls del -100123 8",
+		"Pedido por Gabriel", "Fonte: ", "YouTube", "A seguir · 2 faixas",
+		"controls playnow -100123 7", "controls del -100123 8", "●", "━",
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("payload missing %q:\n%s", want, raw)
@@ -86,6 +86,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 func TestRichPlayerMessageNoThumbNoQueue(t *testing.T) {
 	snap := richSnap()
 	snap.CurrentThumbURL = ""
+	snap.CurrentWebpageURL = "" // no thumbnail to derive either
 	snap.Queue = nil
 	msg, markup := richPlayerMessage(snap, true)
 	if richHasPhoto(msg) {
@@ -135,7 +136,71 @@ func TestSendRichPlayerErrorSurfaces(t *testing.T) {
 	}
 	snap := richSnap()
 	snap.CurrentThumbURL = ""
+	snap.CurrentWebpageURL = ""
 	if err := svc.sendRichPlayer(snap); err == nil {
 		t.Fatal("expected error to surface")
+	}
+}
+
+func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
+	snap := richSnap()
+	snap.Position = 0 // elapsed must still show as 0:00
+	snap.Queue = snap.Queue[:1]
+	snap.Queue[0].Title = "ZÉ VAQUEIRO 2023 - MUSICAS NOVAS ZÉ VAQUEIRO 2023 AS MELHORES"
+	snap.Queue[0].WebpageURL = "https://www.youtube.com/watch?v=xyz"
+	msg, _ := richPlayerMessage(snap, true)
+	raw, _ := json.Marshal(msg)
+	for _, bad := range []string{"▰", "▱", "Player Rich (teste)", "faixa(s)", `"type":"footer"`} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatalf("payload still contains %q:\n%s", bad, raw)
+		}
+	}
+	if !strings.Contains(string(raw), "0:00 / 4:30") {
+		t.Fatalf("elapsed at zero missing:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "A seguir · 1 faixa") {
+		t.Fatalf("singular queue summary missing:\n%s", raw)
+	}
+	// Queue title truncated, and neither heading nor queue title is a
+	// link: the only URL in the payload is the discreet source link.
+	if strings.Count(string(raw), "youtube.com") != 1 {
+		t.Fatalf("expected exactly one (source) link:\n%s", raw)
+	}
+	if strings.Contains(string(raw), "AS MELHORES") {
+		t.Fatalf("queue title not truncated:\n%s", raw)
+	}
+}
+
+func TestRichProgressBarAndClock(t *testing.T) {
+	if got := richProgressBar(0, 100*time.Second); !strings.HasPrefix(got, "●") {
+		t.Fatalf("0%% bar = %q", got)
+	}
+	if got := richProgressBar(50*time.Second, 100*time.Second); !strings.Contains(got, "━") || !strings.Contains(got, "●") || !strings.Contains(got, "─") {
+		t.Fatalf("50%% bar = %q", got)
+	}
+	if got := richProgressBar(100*time.Second, 100*time.Second); strings.Contains(got, "─") {
+		t.Fatalf("100%% bar = %q", got)
+	}
+	if got := richProgressBar(time.Second, 0); got != "" {
+		t.Fatalf("unknown duration bar = %q", got)
+	}
+	if richClock(0) != "0:00" || richClock(-time.Second) != "0:00" || richClock(158*time.Second) != "2:38" {
+		t.Fatal("richClock wrong")
+	}
+}
+
+func TestRichCoverURLUpgrade(t *testing.T) {
+	cases := map[[2]string]string{
+		{"https://i.ytimg.com/vi/abc/mqdefault.jpg", ""}:   "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"https://i.ytimg.com/vi/abc/hqdefault.jpg", ""}:   "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"https://example.com/cover.png", ""}:              "https://example.com/cover.png",
+		{"", "https://www.youtube.com/watch?v=abc123&t=4"}: "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+		{"", "https://youtu.be/xyz"}:                       "https://i.ytimg.com/vi/xyz/hqdefault.jpg",
+		{"", "https://example.com/track"}:                  "",
+	}
+	for in, want := range cases {
+		if got := richCoverURL(in[0], in[1]); got != want {
+			t.Fatalf("richCoverURL(%q,%q) = %q, want %q", in[0], in[1], got, want)
+		}
 	}
 }

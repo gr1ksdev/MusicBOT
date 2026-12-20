@@ -104,9 +104,6 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 		if len(snap.Queue) > 0 {
 			blocks = append(blocks, richQueueBlock(snap))
 		}
-		blocks = append(blocks, gotgbot.InputRichBlockFooter{
-			Text: richText("Player Rich (teste) — snapshot do /richplayer"),
-		})
 		return gotgbot.InputRichMessage{Blocks: blocks}, nil
 	}
 
@@ -114,6 +111,7 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 	if thumb == "" && snap.Current != nil {
 		thumb = snap.Current.ThumbnailURL
 	}
+	thumb = richCoverURL(thumb, snap.CurrentWebpageURL)
 	if withCover && (strings.HasPrefix(thumb, "https://") || strings.HasPrefix(thumb, "http://")) {
 		blocks = append(blocks, gotgbot.InputRichBlockPhoto{
 			Photo: gotgbot.InputMediaPhoto{Media: gotgbot.InputFileByURL(thumb)},
@@ -131,12 +129,12 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 	}
 	blocks = append(blocks, richPara(gotgbot.RichTextBold{Text: richText(status)}))
 
-	heading := truncateRunes(title, 140)
-	var headingText gotgbot.RichText = richText(heading)
-	if snap.CurrentWebpageURL != "" {
-		headingText = gotgbot.RichTextUrl{Text: richText(heading), Url: snap.CurrentWebpageURL}
-	}
-	blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{Text: headingText, Size: 2})
+	// No link on the heading: a linked heading renders blue and huge
+	// in both clients (v1 screenshots). The source link lives in the
+	// meta line below instead.
+	blocks = append(blocks, gotgbot.InputRichBlockSectionHeading{
+		Text: richText(truncateRunes(title, 90)), Size: 3,
+	})
 
 	if snap.CurrentArtist != "" {
 		blocks = append(blocks, richPara(gotgbot.RichTextItalic{
@@ -152,33 +150,40 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 		if pos > snap.Current.Duration {
 			pos = snap.Current.Duration
 		}
-		blocks = append(blocks, richPara(richText(fmt.Sprintf("%s\n%s / %s",
+		blocks = append(blocks, richPara(richText(fmt.Sprintf("%s %s / %s",
 			richProgressBar(pos, snap.Current.Duration),
-			formatDuration(pos), formatDuration(snap.Current.Duration)))))
+			richClock(pos), richClock(snap.Current.Duration)))))
 	}
 
-	var meta []string
+	var meta []gotgbot.RichText
+	addMeta := func(t gotgbot.RichText) {
+		if len(meta) > 0 {
+			meta = append(meta, richText(" · "))
+		}
+		meta = append(meta, t)
+	}
 	if snap.Current != nil && snap.Current.RequestedByName != "" {
-		meta = append(meta, "Pedido por "+snap.Current.RequestedByName)
+		addMeta(richText("Pedido por " + snap.Current.RequestedByName))
 	}
 	if src := richSourceLabel(snap); src != "" {
-		meta = append(meta, "Fonte: "+src)
+		if snap.CurrentWebpageURL != "" {
+			addMeta(gotgbot.RichTextArray{richText("Fonte: "),
+				gotgbot.RichTextUrl{Text: richText(src), Url: snap.CurrentWebpageURL}})
+		} else {
+			addMeta(richText("Fonte: " + src))
+		}
 	}
 	if snap.Loop {
-		meta = append(meta, "🔁 loop ligado")
+		addMeta(richText("🔁 loop ligado"))
 	}
 	if len(meta) > 0 {
-		blocks = append(blocks, richPara(richText(strings.Join(meta, " · "))))
+		blocks = append(blocks, richPara(meta...))
 	}
 
 	if len(snap.Queue) > 0 {
 		blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 		blocks = append(blocks, richQueueBlock(snap))
 	}
-
-	blocks = append(blocks, gotgbot.InputRichBlockFooter{
-		Text: richText("Player Rich (teste) — snapshot do /richplayer, não atualiza sozinho"),
-	})
 
 	svc := &Service{}
 	markup := svc.panelKeyboard(snap, snap.Generation, "player")
@@ -197,30 +202,29 @@ func richQueueBlock(snap player.Snapshot) gotgbot.InputRichBlockDetails {
 		if i >= queueButtonLimit {
 			break
 		}
-		line := truncateRunes(e.Title, 80)
+		line := truncateRunes(e.Title, 48)
 		if e.Artist != "" {
-			line += " — " + truncateRunes(e.Artist, 40)
+			line += " — " + truncateRunes(e.Artist, 24)
 		}
 		if d := formatDuration(e.DurationEstimate); d != "" {
 			line += " · " + d
 		}
-		var text gotgbot.RichText = richText(line)
-		if e.WebpageURL != "" {
-			text = gotgbot.RichTextUrl{Text: richText(line), Url: e.WebpageURL}
-		}
+		// No link: linked queue titles rendered as giant blue
+		// multi-line blocks in both clients (v1 screenshots).
+		text := richText(line)
 		items = append(items, gotgbot.InputRichBlockListItem{
 			Value: int64(i + 1),
 			Type:  "1",
 			Blocks: []gotgbot.InputRichBlock{
 				gotgbot.InputRichBlockParagraph{Text: text},
 				gotgbot.InputRichBlockButtons{Buttons: []gotgbot.RichMessageButton{
-					{Text: richText("▷ Tocar agora"), Style: btnGreen, CallbackData: cbID("playnow", e.ID)},
+					{Text: richText("▷ Tocar"), Style: btnGreen, CallbackData: cbID("playnow", e.ID)},
 					{Text: richText("🗑 Remover"), Style: btnRed, CallbackData: cbID("del", e.ID)},
 				}},
 			},
 		})
 	}
-	summary := fmt.Sprintf("A seguir · %d faixa(s)", len(snap.Queue))
+	summary := fmt.Sprintf("A seguir · %d %s", len(snap.Queue), richFaixas(len(snap.Queue)))
 	if len(snap.Queue) > queueButtonLimit {
 		summary += fmt.Sprintf(" (mostrando %d)", queueButtonLimit)
 	}
@@ -249,13 +253,15 @@ func richSourceLabel(snap player.Snapshot) string {
 	}
 }
 
-// richProgressBar is the character progress bar (Rich Messages have no
-// native progress block), wider than the panel's 10-cell bar.
+// richProgressBar is the character progress bar (Rich Messages have
+// no native progress block). It uses ● ━ ─, which render in both
+// Telegram Desktop and Android; the v1 ▰▱ glyphs showed as tofu
+// boxes in both clients (Gabriel's screenshots).
 func richProgressBar(pos, total time.Duration) string {
 	if total <= 0 {
 		return ""
 	}
-	const cells = 20
+	const cells = 16
 	filled := int(pos * time.Duration(cells) / total)
 	if filled < 0 {
 		filled = 0
@@ -263,5 +269,60 @@ func richProgressBar(pos, total time.Duration) string {
 	if filled > cells {
 		filled = cells
 	}
-	return strings.Repeat("▰", filled) + strings.Repeat("▱", cells-filled)
+	if filled == cells {
+		return strings.Repeat("━", cells-1) + "●"
+	}
+	return strings.Repeat("━", filled) + "●" + strings.Repeat("─", cells-filled-1)
+}
+
+// richClock formats a position/duration always showing a value:
+// formatDuration returns "" for 0, which made the elapsed time
+// vanish at the start of a track (" / 2:38" in the v1 screenshots).
+func richClock(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if s := formatDuration(d); s != "" {
+		return s
+	}
+	return "0:00"
+}
+
+func richFaixas(n int) string {
+	if n == 1 {
+		return "faixa"
+	}
+	return "faixas"
+}
+
+// richCoverURL upgrades small YouTube thumbnails to hqdefault
+// (480x360) and derives one from the watch URL when no thumbnail is
+// known. maxresdefault is avoided: it 404s on many videos, which
+// would cost the cover entirely via the no-photo retry.
+func richCoverURL(thumb, webpage string) string {
+	for _, small := range []string{"/default.jpg", "/mqdefault.jpg", "/sddefault.jpg"} {
+		if strings.HasSuffix(thumb, small) {
+			return strings.TrimSuffix(thumb, small) + "/hqdefault.jpg"
+		}
+	}
+	if thumb != "" {
+		return thumb
+	}
+	if id := youtubeVideoID(webpage); id != "" {
+		return "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg"
+	}
+	return ""
+}
+
+func youtubeVideoID(u string) string {
+	for _, marker := range []string{"youtube.com/watch?v=", "youtu.be/", "youtube.com/shorts/"} {
+		if i := strings.Index(u, marker); i >= 0 {
+			rest := u[i+len(marker):]
+			if j := strings.IndexAny(rest, "&#?/"); j >= 0 {
+				rest = rest[:j]
+			}
+			return rest
+		}
+	}
+	return ""
 }

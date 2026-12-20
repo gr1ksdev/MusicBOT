@@ -223,14 +223,18 @@ func (e *cgoNTGEngine) Connect(chatID int64, params string) error {
 		C.ntg_connect(e.handle, C.int64_t(chatID), cParams, C.bool(false)))
 }
 
-func (e *cgoNTGEngine) SendFrame(chatID int64, pcm []byte) error {
+func (e *cgoNTGEngine) SendFrame(chatID int64, pcm []byte, captureMs int64) error {
 	if len(pcm) == 0 {
 		return nil
 	}
+	// Stamp the capture time like the lib's own readers do
+	// (stream_manager sets TimeMillis() before send_data); a zero
+	// timestamp skews the receiver's arrival-time clock.
+	frameData := C.ntg_frame_data{absolute_capture_timestamp_ms: C.int64_t(captureMs)}
 	return e.check("send_external_frame",
 		C.ntg_send_external_frame(e.handle, C.int64_t(chatID), C.NTG_STREAM_DEVICE_MICROPHONE,
 			(*C.uint8_t)(unsafe.Pointer(&pcm[0])), C.size_t(len(pcm)),
-			C.ntg_frame_data{}))
+			frameData))
 }
 
 func (e *cgoNTGEngine) Pause(chatID int64) error {

@@ -58,8 +58,10 @@ func TestBuildNTGPCMArgs(t *testing.T) {
 	if !strings.Contains(args, "-ss 90.000") {
 		t.Errorf("seek args missing -ss: %q", args)
 	}
-	if ntgFrameBytes != 3840 {
-		t.Errorf("ntgFrameBytes=%d, want 3840 (20ms s16le 48k stereo)", ntgFrameBytes)
+	// The lib sink consumes 10ms frames and ignores the byte count:
+	// anything else chops the audio (see ntgcalls_engine.go).
+	if ntgFrameBytes != 1920 || ntgFrameDur != 10*time.Millisecond {
+		t.Errorf("frame=%d bytes/%s, want 1920/10ms (10ms s16le 48k stereo)", ntgFrameBytes, ntgFrameDur)
 	}
 }
 
@@ -83,6 +85,7 @@ type fakeNTGEngine struct {
 	resumed  int
 	stopped  int
 	bitrate  uint32
+	lastCap  int64
 	cb       func(chatID int64, state ntgConnectionState)
 }
 
@@ -94,11 +97,12 @@ func (f *fakeNTGEngine) SetExternalSource(_ int64, _ uint32, _ uint8, bitrate ui
 	return nil
 }
 func (f *fakeNTGEngine) Connect(int64, string) error { return nil }
-func (f *fakeNTGEngine) SendFrame(_ int64, pcm []byte) error {
+func (f *fakeNTGEngine) SendFrame(_ int64, pcm []byte, captureMs int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.frames++
 	f.frameLen = len(pcm)
+	f.lastCap = captureMs
 	return nil
 }
 func (f *fakeNTGEngine) Pause(int64) error {
@@ -161,13 +165,13 @@ func (c *fakeCtl) TakeStop() bool {
 func (c *fakeCtl) Seeks() <-chan time.Duration { return c.seeks }
 
 // Publish with a fake engine and a script standing in for ffmpeg that
-// emits a fixed amount of PCM: frames must be whole 20ms chunks and
-// the track must end cleanly.
+// emits a fixed amount of PCM: frames must be whole 10ms chunks with
+// capture timestamps, and the track must end cleanly.
 func TestNTGPublishFeedsWholeFramesAndEnds(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-ffmpeg.sh")
 	// 10 frames worth of PCM, ignoring args.
-	body := "#!/bin/sh\nhead -c 38400 /dev/zero\n"
+	body := "#!/bin/sh\nhead -c 19200 /dev/zero\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +182,7 @@ func TestNTGPublishFeedsWholeFramesAndEnds(t *testing.T) {
 	s.joined = &ref
 
 	oc, err := s.Publish(context.Background(), ref,
-		&player.PreparedTrack{Title: "t", FilePath: "x.mp3", Duration: 200 * time.Millisecond},
+		&player.PreparedTrack{Title: "t", FilePath: "x.mp3", Duration: 100 * time.Millisecond},
 		newFakeCtl())
 	if err != nil {
 		t.Fatal(err)
@@ -191,13 +195,16 @@ func TestNTGPublishFeedsWholeFramesAndEnds(t *testing.T) {
 	if eng.frames != 10 || eng.frameLen != ntgFrameBytes {
 		t.Fatalf("frames=%d len=%d, want 10x%d", eng.frames, eng.frameLen, ntgFrameBytes)
 	}
+	if eng.lastCap <= 0 {
+		t.Fatal("frames must carry a capture timestamp (unix ms), got 0")
+	}
 }
 
 func TestNTGPublishPauseResumeSkip(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fake-ffmpeg.sh")
 	// Endless PCM (until killed by context cancel in stopSrc).
-	body := "#!/bin/sh\nwhile :; do head -c 3840 /dev/zero; done\n"
+	body := "#!/bin/sh\nwhile :; do head -c 1920 /dev/zero; done\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -264,12 +271,30 @@ func TestNTGLibLogLevel(t *testing.T) {
 		{ntgLogWarning, "AllocationSequence: No STUN server configured, skipping.", true, true},
 		{ntgLogError, "Unable to set playout device.", false, false},
 		{ntgLogWarning, "Failed to initialize recording", false, false},
+		{ntgLogWarning, "Factory produced duplicate codecs, ignoring [98:video/VP8/90000/0]", false, false},
 		{ntgLogWarning, "real warning", false, true},
 		{ntgLogError, "real error", false, true},
 	}
 	for _, c := range cases {
 		if _, emit := ntgLibLogLevel(c.level, c.msg, c.debug); emit != c.emit {
 			t.Errorf("level=%d msg=%q debug=%v: emit=%v, want %v", c.level, c.msg, c.debug, emit, c.emit)
+		}
+	}
+}
+
+func TestNTGBitrateFromEnv(t *testing.T) {
+	t.Setenv("NTGCALLS_BITRATE_BPS", "")
+	if got := ntgBitrateFromEnv(slog.Default()); got != ntgAudioBitrate {
+		t.Fatalf("default=%d, want %d", got, ntgAudioBitrate)
+	}
+	t.Setenv("NTGCALLS_BITRATE_BPS", "96000")
+	if got := ntgBitrateFromEnv(slog.Default()); got != 96000 {
+		t.Fatalf("env=%d, want 96000", got)
+	}
+	for _, bad := range []string{"abc", "100", "999999999"} {
+		t.Setenv("NTGCALLS_BITRATE_BPS", bad)
+		if got := ntgBitrateFromEnv(slog.Default()); got != ntgAudioBitrate {
+			t.Fatalf("bad %q -> %d, want default %d", bad, got, ntgAudioBitrate)
 		}
 	}
 }

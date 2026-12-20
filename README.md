@@ -155,6 +155,11 @@ com o motor gotd no mesmo grupo/música em cache, e o
 join continua WARN no log + erro no painel. O log interno da lib é
 filtrado por padrão (só WARN/ERROR reais; os avisos inofensivos de todo
 join são suprimidos) — `NTGCALLS_DEBUG=1` libera tudo pra diagnóstico.
+Os frames PCM externos são de 10 ms (o tamanho que o sink da lib
+consome; 20 ms picotava o áudio) com timestamp de captura, e o
+bitrate do encoder pode ser trocado sem recompilar via
+`NTGCALLS_BITRATE_BPS` (padrão 192000). Ao fim de cada faixa,
+`ntgcalls publishing stats` resume frames/atrasos do pacing.
 
 Limitações: Linux amd64/arm64 (glibc); a lib é LGPL-3.0 e entra como link
 dinâmico (`.so`); o teto de qualidade de "participante comum" da call

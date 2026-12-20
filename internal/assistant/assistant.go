@@ -21,6 +21,7 @@ import (
 	"github.com/pion/rtp"
 	"golang.org/x/term"
 
+	gotdlog "github.com/gotd/log"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/auth"
@@ -167,7 +168,13 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 	}
 	client := telegram.NewClient(cfg.AppID, cfg.AppHash, opts)
 
-	gc := calls.NewGroupCall(client.API(), calls.Options{})
+	// Surface the calls lib's own diagnostics (e.g. "no
+	// server-reflexive candidate; sending host-only offer") instead
+	// of the default no-op logger: when a join burns its retries,
+	// that line is the difference between guessing and knowing.
+	// The lib exposes no ICE knobs (STUN/timeouts are hardcoded),
+	// so visibility is the only lever on this path.
+	gc := calls.NewGroupCall(client.API(), calls.Options{Logger: slogGotdLogger{logger}})
 	gc.Register(dispatcher)
 	gc.OnParticipants(func(parts []tg.GroupCallParticipant) {
 		logger.Debug("group call participants updated", "count", len(parts))
@@ -759,4 +766,20 @@ func supergroupRawID(botChatID int64) int64 {
 		return -(botChatID) - 1000000000000
 	}
 	return 0
+}
+
+// slogGotdLogger adapts slog to gotd/log.Logger (levels intentionally
+// share slog's numeric values).
+type slogGotdLogger struct{ logger *slog.Logger }
+
+func (a slogGotdLogger) Enabled(ctx context.Context, level gotdlog.Level) bool {
+	return a.logger.Enabled(ctx, slog.Level(level))
+}
+
+func (a slogGotdLogger) Log(ctx context.Context, level gotdlog.Level, msg string, attrs ...gotdlog.Attr) {
+	args := make([]any, 0, len(attrs)*2)
+	for _, attr := range attrs {
+		args = append(args, attr.Key, attr.Value.Any())
+	}
+	a.logger.Log(ctx, slog.Level(level), msg, args...)
 }

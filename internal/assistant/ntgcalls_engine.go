@@ -9,9 +9,18 @@
 // NTgCalls does not consume RTP packets, so this session implements
 // player.FilePublisher (the same seam the RTMP backend uses): Publish
 // receives the prepared cache file and feeds NTgCalls external PCM
-// frames (s16le, 48 kHz stereo, 20 ms chunks paced in real time) from
+// frames (s16le, 48 kHz stereo, 10 ms chunks paced in real time) from
 // an ffmpeg pipe, with the Opus encoder bitrate set explicitly
 // (ntgAudioBitrate — the lib default is the 32 kbps voice rate).
+//
+// Frame size is load-bearing: the lib's audio sink works in 10 ms
+// frames (AudioSink::frame_time/frame_size_of in the v4 source) and
+// send_pcm ignores the byte count it is handed, declaring
+// sample_rate/100 samples per call. Feeding 20 ms chunks therefore
+// drops the second half of every chunk — measured in a real call as
+// chopped audio and a flickering "speaking" indicator. Frames here
+// are exactly 10 ms, paced at 10 ms, each stamped with its capture
+// time like the lib's own readers do.
 // Pause/resume map to the native NTgCalls controls; skip/stop/seek
 // restart or stop the pipe, exactly like RTMP.
 //
@@ -91,7 +100,9 @@ type ntgEngine interface {
 	SetExternalSource(chatID int64, sampleRate uint32, channels uint8, bitrate uint32) error
 	// Connect hands the joinGroupCall response params to the engine.
 	Connect(chatID int64, params string) error
-	SendFrame(chatID int64, pcm []byte) error
+	// SendFrame sends one 10 ms PCM frame stamped with its capture
+	// time (unix ms), mirroring the lib's internal readers.
+	SendFrame(chatID int64, pcm []byte, captureMs int64) error
 	Pause(chatID int64) error
 	Resume(chatID int64) error
 	Stop(chatID int64) error
@@ -121,9 +132,10 @@ func NewVoiceSession(base *GotdSession, engine string, logger *slog.Logger) (pla
 }
 
 type ntgSession struct {
-	base   *GotdSession
-	engine ntgEngine
-	logger *slog.Logger
+	base    *GotdSession
+	engine  ntgEngine
+	logger  *slog.Logger
+	bitrate uint32
 
 	mu       sync.Mutex
 	joined   *player.ChatRef
@@ -136,7 +148,7 @@ func newNTGSession(base *GotdSession, eng ntgEngine, logger *slog.Logger) *ntgSe
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &ntgSession{base: base, engine: eng, logger: logger}
+	s := &ntgSession{base: base, engine: eng, logger: logger, bitrate: ntgBitrateFromEnv(logger)}
 	eng.OnConnectionChange(s.onConnectionChange)
 	return s
 }
@@ -218,7 +230,7 @@ func (s *ntgSession) Join(ctx context.Context, ref player.ChatRef) error {
 		return err
 	}
 
-	if err := s.engine.SetExternalSource(ref.ID, ntgSampleRate, ntgChannels, ntgAudioBitrate); err != nil {
+	if err := s.engine.SetExternalSource(ref.ID, ntgSampleRate, ntgChannels, s.bitrate); err != nil {
 		return fail("set_stream_sources", fmt.Errorf("ntgcalls set stream sources: %w", err))
 	}
 
@@ -334,10 +346,28 @@ const (
 	// gotd path's 192k transcode; without it NTgCalls encodes at the
 	// 32 kbps voice default (measured in a real call, audibly worse).
 	ntgAudioBitrate = 192000
-	// 20 ms of s16le stereo at 48 kHz.
-	ntgFrameBytes = ntgSampleRate / 50 * ntgChannels * 2
-	ntgFrameDur   = 20 * time.Millisecond
+	// 10 ms of s16le stereo at 48 kHz — the lib sink's frame size
+	// (see the package comment; 20 ms chunks get half dropped).
+	ntgFrameBytes = ntgSampleRate / 100 * ntgChannels * 2
+	ntgFrameDur   = 10 * time.Millisecond
 )
+
+// ntgBitrateFromEnv lets Gabriel A/B the encoder bitrate without a
+// rebuild (NTGCALLS_BITRATE_BPS=96000). Invalid values fall back to
+// the default with a WARN instead of failing the join.
+func ntgBitrateFromEnv(logger *slog.Logger) uint32 {
+	raw := strings.TrimSpace(os.Getenv("NTGCALLS_BITRATE_BPS"))
+	if raw == "" {
+		return ntgAudioBitrate
+	}
+	v, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil || v < 16000 || v > 510000 {
+		logger.Warn("NTGCALLS_BITRATE_BPS inválido, usando padrão",
+			"value", raw, "default_bps", ntgAudioBitrate)
+		return ntgAudioBitrate
+	}
+	return uint32(v)
+}
 
 // Publish implements player.FilePublisher: ffmpeg decodes the cache
 // file to PCM and frames are paced into NTgCalls in real time.
@@ -416,9 +446,23 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 		_ = s.engine.Pause(ref.ID)
 	}
 	s.logger.Info("ntgcalls publishing started", "chat_id", ref.ID, "title", prepared.Title, "paused", paused,
-		"route", "external-pcm", "bitrate_bps", ntgAudioBitrate)
+		"route", "external-pcm", "bitrate_bps", s.bitrate, "frame_ms", ntgFrameDur.Milliseconds())
 
 	frame := make([]byte, ntgFrameBytes)
+	// Pacing instrumentation: a healthy publish sends one frame per
+	// 10 ms tick; gaps mean our loop (or the machine) stalled and
+	// the call heard silence. Summarized once at the end so the log
+	// stays clean during playback.
+	var framesSent, lateFrames int64
+	var maxGap time.Duration
+	var lastSend time.Time
+	defer func() {
+		if framesSent > 0 {
+			s.logger.Info("ntgcalls publishing stats", "chat_id", ref.ID,
+				"frames", framesSent, "late_frames", lateFrames,
+				"max_gap_ms", maxGap.Milliseconds())
+		}
+	}()
 	ticker := time.NewTicker(ntgFrameDur)
 	defer ticker.Stop()
 	seekCh := ctl.Seeks()
@@ -473,13 +517,24 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 			n, err := io.ReadFull(src.r, frame)
 			if n > 0 {
 				// Pad a short final chunk with silence so the engine
-				// always receives whole 20 ms frames.
+				// always receives whole 10 ms frames.
 				for i := n; i < len(frame); i++ {
 					frame[i] = 0
 				}
-				if serr := s.engine.SendFrame(ref.ID, frame); serr != nil {
+				now := time.Now()
+				if serr := s.engine.SendFrame(ref.ID, frame, now.UnixMilli()); serr != nil {
 					return player.PlayError, fmt.Errorf("ntgcalls send frame: %w", serr)
 				}
+				if !lastSend.IsZero() {
+					if gap := now.Sub(lastSend); gap > maxGap {
+						maxGap = gap
+					}
+					if now.Sub(lastSend) > 25*time.Millisecond {
+						lateFrames++
+					}
+				}
+				lastSend = now
+				framesSent++
 				pos += ntgFrameDur
 			}
 			if err != nil {
@@ -561,6 +616,9 @@ var ntgHarmlessLibLogs = []string{
 	"Unable to set playout device",
 	"Failed to initialize recording",
 	"No STUN server configured",
+	// v4 codec factory registers VP8/VP9/AV1 twice and warns about
+	// its own duplicates on every join; audio-only bot, no effect.
+	"Factory produced duplicate codecs",
 }
 
 // ntgLibLogLevel decides how a native lib log line is surfaced.

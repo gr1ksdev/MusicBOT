@@ -48,7 +48,7 @@ func Load() (*Config, error) {
 		TypeTubeAPIKey:    strings.TrimSpace(os.Getenv("TYPETUBE_API_KEY")),
 		TypeTubeTransport: strings.ToLower(envOr("TYPETUBE_TRANSPORT", "rest")),
 		FallenAPIKey:      strings.TrimSpace(os.Getenv("FALLEN_API_KEY")),
-		FallenAPIURL:      strings.TrimRight(envOr("FALLEN_API_URL", "https://beta.fallenapi.fun"), "/"),
+		FallenAPIURL:      strings.TrimRight(envOr("FALLEN_API_URL", "https://api.onegrab.fun"), "/"),
 		TelegramAppHash:   strings.TrimSpace(firstEnv("TELEGRAM_APP_HASH", "APP_HASH")),
 		AssistantMode:     strings.ToLower(strings.TrimSpace(os.Getenv("ASSISTANT_MODE"))),
 		AssistantSession:  envOr("ASSISTANT_SESSION_FILE", "data/session.json"),

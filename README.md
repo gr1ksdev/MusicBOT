@@ -4,7 +4,7 @@ Bot de grupo do Telegram que toca música no **voice chat** usando:
 
 - **[gotgbot](https://github.com/PaulSonOfLars/gotgbot)** — comandos e botões (Bot API);
 - **[gotd](https://github.com/gotd/td)** — conexão MTProto de uma **conta de usuário assistente** que entra na chamada;
-- **[FallenAPI](https://t.me/FallenApiBot)** — provedor **principal** (opcional, com chave): resolve links Spotify/Apple Music/SoundCloud/JioSaavn/Deezer/Tidal/etc. e baixa as faixas, inclusive do YouTube;
+- **[FallenAPI](https://t.me/FallenApiBot)** — provedor **principal** (opcional, com chave; API do @FallenApiBot, hoje em `api.onegrab.fun`): resolve links Spotify/Apple Music/SoundCloud/JioSaavn/Deezer/Tidal/etc. e baixa as faixas, inclusive do YouTube;
 - **[TypeTube-Go](https://github.com/playeon/TypeTube-Go)** — complemento/reserva: busca por texto e fallback quando a Fallen falha (quota/429, 5xx, timeout) ou não está configurada;
 - **ffmpeg/libopus** — conversão local para Opus 48 kHz estéreo, frames de 20 ms.
 
@@ -89,7 +89,7 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | Token do BotFather |
 | `FALLEN_API_KEY` | — | Chave FallenAPI (@FallenApiBot `/apikey`); vazia = Fallen desligada, só TypeTube |
-| `FALLEN_API_URL` | `https://beta.fallenapi.fun` | Base da FallenAPI |
+| `FALLEN_API_URL` | `https://api.onegrab.fun` | Base da FallenAPI |
 | `FALLEN_TIMEOUT_MS` | `30000` | Timeout das chamadas FallenAPI/download |
 | `TYPETUBE_API_KEY` | — | Chave TypeTube (busca por texto + reserva) |
 | `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
@@ -168,7 +168,7 @@ Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com
 - **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call (keep-alive). Se persistir, teste outra rede/VPS ou o modo RTMP.
 - **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.
 - **ffmpeg sem libopus** — erro ao iniciar; instale um ffmpeg completo ou use o Docker.
-- **Quota/429 da FallenAPI** — o download/resolve cai automaticamente pra TypeTube (reserva); veja seu plano no `@FallenApiBot`.
+- **Quota/429 da FallenAPI** — o download/resolve cai automaticamente pra TypeTube (reserva); veja seu plano no `@FallenApiBot`. O arquivo dela costuma vir como mensagem num canal do Telegram (`cdnurl` `t.me/...`) e quem baixa é a conta assistente — ela precisa ter acesso a esse canal, senão o download também cai pra reserva.
 - **Quota/429 da TypeTube** — veja o plano em `@TypeTubeBot`; o bot mostra o erro no painel.
 - **Login do assistente travado esperando código/senha** — rode o bot num terminal interativo (não como serviço destacado) na primeira vez; depois que a sessão for salva, pode rodar em background/Docker.
 - **Código de login não chega** — confira o número (formato `+55...`), olhe as outras sessões do Telegram (o código costuma ir para lá primeiro) e digite `resend` no prompt após o timeout.

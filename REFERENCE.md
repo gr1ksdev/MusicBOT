@@ -24,7 +24,7 @@ Combinações válidas:
 |---|---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | sempre | Token do bot (@BotFather) |
 | `FALLEN_API_KEY` | — | não | Chave da FallenAPI via [@FallenApiBot](https://t.me/FallenApiBot) (`/apikey`). Com chave, ela é o provedor **principal**; vazia, fica desligada |
-| `FALLEN_API_URL` | `https://beta.fallenapi.fun` | não | Base da FallenAPI |
+| `FALLEN_API_URL` | `https://api.onegrab.fun` | não | Base da FallenAPI |
 | `FALLEN_TIMEOUT_MS` | `30000` | não | Timeout das chamadas FallenAPI e do download do CDN |
 | `TYPETUBE_API_KEY` | — | sempre | Chave gratuita via [@TypeTubeBot](https://t.me/TypeTubeBot) — busca por texto + reserva |
 | `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS) ou `rpc` (TCP persistente da TypeTube) |
@@ -86,7 +86,7 @@ Comportamentos de UX importantes:
      /stop ou timeout sai da call)
 ```
 
-- **Provedores:** FallenAPI principal (resolve links das plataformas dela e baixa, inclusive faixa do YouTube; arquivo tende a MP3, então sempre transcodifica). TypeTube é a reserva e faz a busca por texto; nela, a seleção de stream é maior bitrate, Opus primeiro (stream-copy sem perda quando já é Opus 48 kHz estéreo). Erro de link inválido/não encontrado na Fallen **não** gasta chamada na reserva; `cdnurl` em formato `t.me/...` cai pra reserva nesta versão.
+- **Provedores:** FallenAPI principal (API do @FallenApiBot, hoje em `api.onegrab.fun`; resolve links das plataformas dela e baixa, inclusive faixa do YouTube; arquivo tende a MP3, então sempre transcodifica). TypeTube é a reserva e faz a busca por texto; nela, a seleção de stream é maior bitrate, Opus primeiro (stream-copy sem perda quando já é Opus 48 kHz estéreo). Erro de link inválido/não encontrado na Fallen **não** gasta chamada na reserva. O `cdnurl` dela costuma ser um link `t.me/...` (arquivo numa mensagem de canal do Telegram): nesse caso quem baixa é a **conta assistente** via MTProto, então ela precisa conseguir acessar esse canal; sem assistente conectado (dryrun) ou sem acesso, cai pra reserva.
 - **Cache por provedor:** arquivo da Fallen fica em `<chave>-fallen.mp3`, sem colidir com o arquivo Opus/AAC da TypeTube da mesma faixa; cache antigo da TypeTube continua válido.
 - **Transcode (quando necessário):** Opus 48 kHz estéreo, `OPUS_BITRATE` (192k), `-application audio -compression_level 10`, frames de 20 ms.
 - **Download:** ranges paralelos de 1 MiB (`DOWNLOAD_WORKERS`); arquivos ≤ chunk usariam single-stream — por isso o chunk é pequeno.

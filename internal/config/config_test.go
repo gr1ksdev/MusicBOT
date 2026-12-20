@@ -68,7 +68,7 @@ func TestLoadFallenDefaultsAndOverrides(t *testing.T) {
 	if cfg.FallenAPIKey != "" {
 		t.Errorf("FallenAPIKey = %q, want empty (desligada)", cfg.FallenAPIKey)
 	}
-	if cfg.FallenAPIURL != "https://beta.fallenapi.fun" {
+	if cfg.FallenAPIURL != "https://api.onegrab.fun" {
 		t.Errorf("FallenAPIURL = %q, want default", cfg.FallenAPIURL)
 	}
 	if cfg.FallenTimeoutMs != 30_000 {
@@ -90,7 +90,7 @@ func TestLoadFallenDefaultsAndOverrides(t *testing.T) {
 	if _, err := Load(); err == nil {
 		t.Error("expected error for invalid FALLEN_API_URL")
 	}
-	t.Setenv("FALLEN_API_URL", "https://beta.fallenapi.fun")
+	t.Setenv("FALLEN_API_URL", "https://api.onegrab.fun")
 	t.Setenv("FALLEN_TIMEOUT_MS", "0")
 	if _, err := Load(); err == nil {
 		t.Error("expected error for non-positive FALLEN_TIMEOUT_MS")

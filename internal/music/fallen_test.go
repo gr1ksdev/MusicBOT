@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -27,6 +30,7 @@ type fakeFallen struct {
 	cdnURL       string // empty = serve /cdn.mp3 from this server
 	seenAPIKey   string
 	cdnAPIKey    string
+	trackVideo   string
 	getURLCalls  int
 	trackCalls   int
 }
@@ -48,6 +52,7 @@ func newFakeFallen(t *testing.T) *fakeFallen {
 	mux.HandleFunc("/api/track", func(w http.ResponseWriter, r *http.Request) {
 		f.trackCalls++
 		f.seenAPIKey = r.Header.Get("X-API-Key")
+		f.trackVideo = r.URL.Query().Get("video")
 		if f.trackStatus != 0 {
 			w.WriteHeader(f.trackStatus)
 			fmt.Fprintf(w, `{"error":"falhou com a chave %s"}`, testFallenKey)
@@ -201,6 +206,9 @@ func TestPrepareDownloadsFallenFirst(t *testing.T) {
 	if f.cdnAPIKey != "" {
 		t.Errorf("chave vazou pro CDN: X-API-Key = %q", f.cdnAPIKey)
 	}
+	if f.trackVideo != "false" {
+		t.Errorf("/api/track video = %q, want false (áudio)", f.trackVideo)
+	}
 }
 
 func TestPrepareFallsBackToReserveOn429(t *testing.T) {
@@ -352,6 +360,144 @@ func TestIsFallenPlatformURL(t *testing.T) {
 	for in, want := range cases {
 		if got := IsFallenPlatformURL(in); got != want {
 			t.Errorf("IsFallenPlatformURL(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestDefaultFallenBaseURL(t *testing.T) {
+	if DefaultFallenBaseURL != "https://api.onegrab.fun" {
+		t.Errorf("DefaultFallenBaseURL = %q, want https://api.onegrab.fun", DefaultFallenBaseURL)
+	}
+	client := NewFallenClient("", testFallenKey, time.Second)
+	if client.BaseURL() != "https://api.onegrab.fun" {
+		t.Errorf("client BaseURL = %q, want default", client.BaseURL())
+	}
+}
+
+func TestFallenTransportErrorClassification(t *testing.T) {
+	secretURL := "https://api.onegrab.fun/api/track?url=https://example.com/" + testFallenKey
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"dns", &url.Error{Op: "Get", URL: secretURL, Err: &net.DNSError{Err: "no such host", Name: "api.onegrab.fun", IsNotFound: true}}, "falha de rede (DNS)"},
+		{"refused", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), "falha de rede (conexão recusada)"},
+		{"eof", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), "falha de rede (conexão encerrada/EOF)"},
+		{"reset", fmt.Errorf("read: %w", syscall.ECONNRESET), "falha de rede (conexão encerrada/EOF)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fallenTransportError("track", context.Background(), tc.err)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %q, want containing %q", err, tc.want)
+			}
+			if !IsRecoverableFallenError(err) {
+				t.Errorf("erro de transporte deveria ser recuperável: %v", err)
+			}
+			if strings.Contains(err.Error(), testFallenKey) || strings.Contains(err.Error(), "api.onegrab.fun") {
+				t.Errorf("erro vazou URL/chave: %v", err)
+			}
+		})
+	}
+}
+
+type fakeTelegramDownloader struct {
+	err   error
+	calls int
+	link  string
+}
+
+func (f *fakeTelegramDownloader) DownloadMessageMedia(_ context.Context, link, destPath string) error {
+	f.calls++
+	f.link = link
+	if f.err != nil {
+		return f.err
+	}
+	return os.WriteFile(destPath, []byte("fake-telegram-mp3"), 0o644)
+}
+
+func fallenEntry() *player.QueueEntry {
+	return &player.QueueEntry{
+		Input:            "https://open.spotify.com/track/xyz",
+		Title:            "Blinding Lights",
+		DurationEstimate: 202 * time.Second,
+		MimeType:         "audio/mpeg",
+		CacheKey:         "fallenkey",
+		WebpageURL:       "https://www.youtube.com/watch?v=J7p4bzqLvCw",
+		Source:           SourceFallen,
+		SourceURL:        "https://www.youtube.com/watch?v=J7p4bzqLvCw",
+	}
+}
+
+func TestPrepareDownloadsTelegramCDNURLViaAssistant(t *testing.T) {
+	f := newFakeFallen(t)
+	f.cdnURL = "https://t.me/canaldemusica/123"
+	svc, reserveResolves, reserveDownloads := newTestService(t, f, true)
+	dl := &fakeTelegramDownloader{}
+	svc.WithTelegramDownloader(dl)
+
+	prepared, err := svc.Prepare(context.Background(), fallenEntry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Source != SourceFallen {
+		t.Errorf("prepared source = %q, want fallen (cdnurl t.me baixado pelo assistente)", prepared.Source)
+	}
+	if dl.calls != 1 || dl.link != "https://t.me/canaldemusica/123" {
+		t.Errorf("downloader calls/link = %d/%q", dl.calls, dl.link)
+	}
+	if *reserveResolves != 0 || *reserveDownloads != 0 {
+		t.Errorf("reserva chamada %d/%d, want 0/0", *reserveResolves, *reserveDownloads)
+	}
+}
+
+func TestPrepareFallsBackWhenTelegramDownloadFails(t *testing.T) {
+	f := newFakeFallen(t)
+	f.cdnURL = "https://t.me/canaldemusica/123"
+	svc, reserveResolves, reserveDownloads := newTestService(t, f, true)
+	svc.WithTelegramDownloader(&fakeTelegramDownloader{err: fmt.Errorf("sem acesso ao canal https://t.me/canaldemusica/123")})
+
+	prepared, err := svc.Prepare(context.Background(), fallenEntry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Source != SourceTypeTube {
+		t.Errorf("prepared source = %q, want typetube (reserva)", prepared.Source)
+	}
+	if *reserveResolves != 1 || *reserveDownloads != 1 {
+		t.Errorf("reserva resolve/download = %d/%d, want 1/1", *reserveResolves, *reserveDownloads)
+	}
+}
+
+func TestParseTelegramMessageLink(t *testing.T) {
+	valid := map[string]TelegramMessageRef{
+		"https://t.me/canaldemusica/123":        {Username: "canaldemusica", MessageID: 123},
+		"https://t.me/CanalDeMusica/7?single":   {Username: "CanalDeMusica", MessageID: 7},
+		"https://telegram.me/canaldemusica/42/": {Username: "canaldemusica", MessageID: 42},
+		"https://t.me/c/1234567890/55":          {ChannelID: 1234567890, MessageID: 55},
+	}
+	for in, want := range valid {
+		got, ok := ParseTelegramMessageLink(in)
+		if !ok || got != want {
+			t.Errorf("ParseTelegramMessageLink(%q) = %+v, %v; want %+v", in, got, ok, want)
+		}
+	}
+	invalid := []string{
+		"https://t.me/canaldemusica",
+		"https://t.me/canaldemusica/abc",
+		"https://t.me/canaldemusica/0",
+		"https://t.me/joinchat/AAAAAEabc123",
+		"https://t.me/+AbCdEfGhIjKlMnOp",
+		"https://t.me/c/123",
+		"https://t.me/c/abc/123",
+		"https://example.com/canaldemusica/123",
+		"canaldemusica/123",
+		"",
+	}
+	for _, in := range invalid {
+		if got, ok := ParseTelegramMessageLink(in); ok {
+			t.Errorf("ParseTelegramMessageLink(%q) = %+v, want invalid", in, got)
 		}
 	}
 }

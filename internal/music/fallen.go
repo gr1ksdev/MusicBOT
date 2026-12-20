@@ -2,6 +2,8 @@ package music
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -21,11 +24,12 @@ import (
 // and the reserve/fallback. The API shape below mirrors the integration
 // used by other Telegram music bots (e.g. YukkiMusic):
 //
-//	GET {base}/api/get_url?url=<link>  -> {"results":[{title,id,url,thumbnail,duration}]}
-//	GET {base}/api/track?url=<track>   -> {"cdnurl":"https://..."}
+//	GET {base}/api/get_url?url=<link>            -> {"results":[{title,id,url,thumbnail,duration}]}
+//	GET {base}/api/track?url=<track>&video=false -> {"cdnurl":"https://..."}
 //
 // Auth is the X-API-Key header; keys come from @FallenApiBot (/apikey).
-const DefaultFallenBaseURL = "https://beta.fallenapi.fun"
+// The service currently lives at api.onegrab.fun.
+const DefaultFallenBaseURL = "https://api.onegrab.fun"
 
 const (
 	fallenMaxJSONBytes     = 2 << 20   // 2 MiB
@@ -68,12 +72,24 @@ func IsRecoverableFallenError(err error) bool {
 	return errors.As(err, &fe) && fe.Recoverable
 }
 
+// TelegramMediaDownloader downloads the media file of a Telegram
+// message link (https://t.me/<username>/<msgID>) to destPath. The
+// FallenAPI/OneGrab cdnurl commonly points at a message in a Telegram
+// channel instead of a plain HTTP file, so the assistant account
+// fetches it over MTProto. Implemented by internal/assistant; a nil
+// downloader keeps the old behavior (recoverable error -> reserve).
+type TelegramMediaDownloader interface {
+	DownloadMessageMedia(ctx context.Context, link, destPath string) error
+}
+
 // FallenClient talks to the FallenAPI. A nil client (or empty key)
 // means the provider is disabled.
 type FallenClient struct {
 	baseURL    string
 	apiKey     string
 	httpClient *http.Client
+	// telegramDownloader fetches t.me cdnurl media; nil disables it.
+	telegramDownloader TelegramMediaDownloader
 	// maxDownloadBytes is overridable in tests.
 	maxDownloadBytes int64
 }
@@ -93,6 +109,15 @@ func NewFallenClient(baseURL, apiKey string, timeout time.Duration) *FallenClien
 		httpClient:       &http.Client{Timeout: timeout},
 		maxDownloadBytes: fallenMaxDownloadBytes,
 	}
+}
+
+// WithTelegramDownloader enables downloading t.me cdnurl media through
+// the assistant account. Returns the client for chaining.
+func (c *FallenClient) WithTelegramDownloader(d TelegramMediaDownloader) *FallenClient {
+	if c != nil {
+		c.telegramDownloader = d
+	}
+	return c
 }
 
 // Configured reports whether the provider can be used.
@@ -133,7 +158,7 @@ func (c *FallenClient) ResolveURL(ctx context.Context, rawURL string) ([]FallenT
 		return nil, &FallenError{Op: "get_url", msg: "não configurada (FALLEN_API_KEY vazia)"}
 	}
 	var resp fallenResultsJSON
-	if err := c.getJSON(ctx, "get_url", "/api/get_url", rawURL, &resp); err != nil {
+	if err := c.getJSON(ctx, "get_url", "/api/get_url", rawURL, nil, &resp); err != nil {
 		return nil, err
 	}
 	tracks := make([]FallenTrack, 0, len(resp.Results))
@@ -163,15 +188,19 @@ func (c *FallenClient) ResolveURL(ctx context.Context, rawURL string) ([]FallenT
 }
 
 // DownloadTrack resolves the CDN URL for trackURL via /api/track and
-// downloads the file to destPath. A t.me CDN link is reported as a
-// recoverable error (v1 does not fetch Telegram message media), so the
-// caller falls back to the reserve provider.
+// downloads the file to destPath. The cdnurl is commonly a t.me message
+// link (the file lives in a Telegram channel); those are fetched via
+// the assistant account when a TelegramMediaDownloader is wired, and
+// reported as a recoverable error otherwise, so the caller falls back
+// to the reserve provider.
 func (c *FallenClient) DownloadTrack(ctx context.Context, trackURL, destPath string) error {
 	if !c.Configured() {
 		return &FallenError{Op: "track", msg: "não configurada (FALLEN_API_KEY vazia)"}
 	}
 	var resp fallenTrackResponseJSON
-	if err := c.getJSON(ctx, "track", "/api/track", trackURL, &resp); err != nil {
+	// video=false asks for the audio file, as in the official example.
+	extra := url.Values{"video": {"false"}}
+	if err := c.getJSON(ctx, "track", "/api/track", trackURL, extra, &resp); err != nil {
 		return err
 	}
 	cdnURL := strings.TrimSpace(resp.CDNURL)
@@ -179,13 +208,19 @@ func (c *FallenClient) DownloadTrack(ctx context.Context, trackURL, destPath str
 		return &FallenError{Op: "track", Recoverable: true, msg: "resposta sem cdnurl"}
 	}
 	if isTelegramLink(cdnURL) {
-		return &FallenError{Op: "track", Recoverable: true, msg: "cdnurl é link t.me (não suportado nesta versão)"}
+		return c.downloadTelegramMedia(ctx, cdnURL, destPath)
 	}
 	return c.downloadFile(ctx, cdnURL, destPath)
 }
 
-func (c *FallenClient) getJSON(ctx context.Context, op, endpoint, rawURL string, out any) error {
-	apiURL := c.baseURL + endpoint + "?url=" + url.QueryEscape(rawURL)
+func (c *FallenClient) getJSON(ctx context.Context, op, endpoint, rawURL string, extra url.Values, out any) error {
+	query := url.Values{"url": {rawURL}}
+	for key, values := range extra {
+		for _, value := range values {
+			query.Add(key, value)
+		}
+	}
+	apiURL := c.baseURL + endpoint + "?" + query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return &FallenError{Op: op, msg: "montar requisição falhou"}
@@ -280,9 +315,30 @@ func fallenStatusError(op string, status int) error {
 
 func fallenTransportError(op string, ctx context.Context, err error) error {
 	// Never wrap the raw error: *url.Error embeds the full request URL
-	// (query included, and the CDN URL on downloads).
+	// (query included, and the CDN URL on downloads). Classify only by
+	// error type/sentinel, so the message stays safe to log while still
+	// pointing at the cause (a dead host shows up as DNS/refused/EOF).
 	if ctx != nil && ctx.Err() != nil {
 		return &FallenError{Op: op, Recoverable: true, msg: "cancelado/timeout"}
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return &FallenError{Op: op, Recoverable: true, msg: "falha de rede (DNS)"}
+	}
+	var recordErr tls.RecordHeaderError
+	var hostErr x509.HostnameError
+	var certErr x509.CertificateInvalidError
+	var authorityErr x509.UnknownAuthorityError
+	if errors.As(err, &recordErr) || errors.As(err, &hostErr) ||
+		errors.As(err, &certErr) || errors.As(err, &authorityErr) {
+		return &FallenError{Op: op, Recoverable: true, msg: "falha de rede (TLS)"}
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return &FallenError{Op: op, Recoverable: true, msg: "falha de rede (conexão recusada)"}
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &FallenError{Op: op, Recoverable: true, msg: "falha de rede (conexão encerrada/EOF)"}
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -349,4 +405,91 @@ func isTelegramLink(rawURL string) bool {
 	}
 	host := strings.ToLower(u.Hostname())
 	return host == "t.me" || host == "telegram.me" || strings.HasSuffix(host, ".t.me")
+}
+
+// TelegramMessageRef identifies one message in a channel/supergroup,
+// parsed from a t.me link. Exactly one of Username/ChannelID is set.
+type TelegramMessageRef struct {
+	Username  string // public channel username, without @
+	ChannelID int64  // raw MTProto channel id, from t.me/c/<id>/...
+	MessageID int
+}
+
+// ParseTelegramMessageLink parses https://t.me/<username>/<msgID> and
+// https://t.me/c/<channelID>/<msgID> (telegram.me works too). Anything
+// else — invite links, profiles, posts without id — is rejected.
+func ParseTelegramMessageLink(rawURL string) (TelegramMessageRef, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return TelegramMessageRef{}, false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "t.me" && host != "telegram.me" {
+		return TelegramMessageRef{}, false
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) == 3 && parts[0] == "c" {
+		channelID, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || channelID <= 0 {
+			return TelegramMessageRef{}, false
+		}
+		msgID, err := strconv.Atoi(parts[2])
+		if err != nil || msgID <= 0 {
+			return TelegramMessageRef{}, false
+		}
+		return TelegramMessageRef{ChannelID: channelID, MessageID: msgID}, true
+	}
+	if len(parts) != 2 {
+		return TelegramMessageRef{}, false
+	}
+	msgID, err := strconv.Atoi(parts[1])
+	if err != nil || msgID <= 0 {
+		return TelegramMessageRef{}, false
+	}
+	username := parts[0]
+	if !validTelegramUsername(username) {
+		return TelegramMessageRef{}, false
+	}
+	return TelegramMessageRef{Username: username, MessageID: msgID}, true
+}
+
+func validTelegramUsername(s string) bool {
+	if len(s) < 5 || len(s) > 32 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_') {
+			return false
+		}
+	}
+	// Reserved t.me paths are not channel usernames.
+	switch strings.ToLower(s) {
+	case "joinchat", "addstickers", "share", "proxy", "socks", "iv", "bg", "setlanguage":
+		return false
+	}
+	return true
+}
+
+func (c *FallenClient) downloadTelegramMedia(ctx context.Context, link, destPath string) error {
+	if _, ok := ParseTelegramMessageLink(link); !ok {
+		return &FallenError{Op: "track", Recoverable: true, msg: "cdnurl t.me em formato não suportado"}
+	}
+	if c.telegramDownloader == nil {
+		return &FallenError{Op: "track", Recoverable: true, msg: "cdnurl é link t.me e o assistente não está disponível para baixar"}
+	}
+	if err := c.telegramDownloader.DownloadMessageMedia(ctx, link, destPath); err != nil {
+		_ = os.Remove(destPath)
+		// Sanitized on purpose: the raw error may embed the link.
+		return &FallenError{Op: "track", Recoverable: true, msg: "download da mídia do Telegram (cdnurl t.me) falhou"}
+	}
+	st, err := os.Stat(destPath)
+	if err != nil || st.Size() <= 0 {
+		_ = os.Remove(destPath)
+		return &FallenError{Op: "track", Recoverable: true, msg: "mídia do Telegram vazia"}
+	}
+	if st.Size() > c.maxDownloadBytes {
+		_ = os.Remove(destPath)
+		return &FallenError{Op: "track", Recoverable: true, msg: "arquivo grande demais"}
+	}
+	return nil
 }

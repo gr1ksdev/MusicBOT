@@ -216,6 +216,9 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 			return err
 		}
 		voice = gotdSession
+		// The FallenAPI cdnurl usually points at a Telegram channel
+		// message; the assistant account downloads that media.
+		musicSvc.WithTelegramDownloader(gotdSession)
 		go func() {
 			if err := gotdSession.Run(assistantCtx); err != nil && assistantCtx.Err() == nil {
 				logger.Error("assistant gotd encerrado com erro", "error", err)

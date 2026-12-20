@@ -6,8 +6,9 @@
 // Spotify/Apple Music/SoundCloud/etc. links and downloads tracks
 // (including YouTube ones). TypeTube is the complement/reserve: it does
 // text search (FallenAPI has none) and takes over when FallenAPI fails
-// recoverably (quota/429, 5xx, timeout, network, t.me CDN link) or is
-// not configured.
+// recoverably (quota/429, 5xx, timeout, network) or is not
+// configured. Its cdnurl usually points at a Telegram channel message,
+// fetched through the assistant account (TelegramMediaDownloader).
 package music
 
 import (
@@ -81,6 +82,17 @@ func (s *Service) WithFallen(c *FallenClient) *Service {
 	} else {
 		s.logger.Warn("FallenAPI desligada (FALLEN_API_KEY não definida): usando só TypeTube")
 	}
+	return s
+}
+
+// WithTelegramDownloader wires the assistant account as fetcher for
+// t.me cdnurl media (the FallenAPI's usual delivery form). Without it,
+// t.me cdnurls fall back to the reserve provider.
+func (s *Service) WithTelegramDownloader(d TelegramMediaDownloader) *Service {
+	if s.fallen == nil {
+		s.fallen = NewFallenClient("", "", 0)
+	}
+	s.fallen.WithTelegramDownloader(d)
 	return s
 }
 

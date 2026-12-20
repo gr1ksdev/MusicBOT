@@ -1,6 +1,11 @@
 services:
   bot:
-    build: .
+    # Para o motor NTgCalls: WITH_NTGCALLS=1 no build e
+    # VOICE_ENGINE=ntgcalls no .env. Padrão: build Go puro, engine gotd.
+    build:
+      context: .
+      args:
+        WITH_NTGCALLS: "${WITH_NTGCALLS:-0}"
     env_file: .env
     environment:
       MUSIC_CACHE_DIR: /data/cache

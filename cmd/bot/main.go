@@ -215,7 +215,15 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		if err != nil {
 			return err
 		}
-		voice = gotdSession
+		// VOICE_ENGINE picks who negotiates/transmits the call: gotd
+		// (pion, pure Go, default) or ntgcalls (native, CGO build tag).
+		// The assistant account stays gotd either way. A misconfigured
+		// engine fails fast here instead of silently falling back.
+		voice, err = assistant.NewVoiceSession(gotdSession, cfg.VoiceEngine, logger)
+		if err != nil {
+			return err
+		}
+		logger.Info("voice engine selecionado", "engine", cfg.VoiceEngine)
 		// The FallenAPI cdnurl usually points at a Telegram channel
 		// message; the assistant account downloads that media.
 		musicSvc.WithTelegramDownloader(gotdSession)

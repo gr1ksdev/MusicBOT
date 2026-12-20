@@ -22,12 +22,17 @@ type Config struct {
 	// FallenAPI is the primary download/resolve provider when a key is
 	// set; empty key disables it and TypeTube works alone (search +
 	// download). Keys come from @FallenApiBot (/apikey).
-	FallenAPIKey     string
-	FallenAPIURL     string
-	FallenTimeoutMs  int
-	TelegramAppID    int
-	TelegramAppHash  string
-	AssistantMode    string // "gotd", "rtmp" or "dryrun"
+	FallenAPIKey    string
+	FallenAPIURL    string
+	FallenTimeoutMs int
+	TelegramAppID   int
+	TelegramAppHash string
+	AssistantMode   string // "gotd", "rtmp" or "dryrun"
+	// VoiceEngine selects who negotiates/transmits the group call in
+	// gotd mode: "gotd" (default, pion WebRTC, pure Go) or "ntgcalls"
+	// (native NTgCalls via CGO, build tag ntgcalls). The assistant
+	// account/session stays gotd either way.
+	VoiceEngine      string
 	Mode             string // "polling" (default) or "webhook" (update delivery)
 	AppURL           string // public base URL in webhook mode (https://...)
 	Port             int    // internal listen port in webhook mode
@@ -51,6 +56,7 @@ func Load() (*Config, error) {
 		FallenAPIURL:      strings.TrimRight(envOr("FALLEN_API_URL", "https://api.onegrab.fun"), "/"),
 		TelegramAppHash:   strings.TrimSpace(firstEnv("TELEGRAM_APP_HASH", "APP_HASH")),
 		AssistantMode:     strings.ToLower(strings.TrimSpace(os.Getenv("ASSISTANT_MODE"))),
+		VoiceEngine:       strings.ToLower(envOr("VOICE_ENGINE", "gotd")),
 		AssistantSession:  envOr("ASSISTANT_SESSION_FILE", "data/session.json"),
 		AssistantPhone:    strings.TrimSpace(firstEnv("TELEGRAM_ASSISTANT_PHONE", "ASSISTANT_PHONE")),
 		CacheDir:          envOr("MUSIC_CACHE_DIR", "data/cache"),
@@ -127,6 +133,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.AssistantMode != "gotd" && cfg.AssistantMode != "dryrun" && cfg.AssistantMode != "rtmp" {
 		return nil, fmt.Errorf("ASSISTANT_MODE deve ser \"gotd\", \"rtmp\" ou \"dryrun\", recebido %q", cfg.AssistantMode)
+	}
+	if cfg.VoiceEngine != "gotd" && cfg.VoiceEngine != "ntgcalls" {
+		return nil, fmt.Errorf("VOICE_ENGINE deve ser \"gotd\" ou \"ntgcalls\", recebido %q", cfg.VoiceEngine)
+	}
+	if cfg.VoiceEngine == "ntgcalls" && cfg.AssistantMode != "gotd" {
+		return nil, fmt.Errorf("VOICE_ENGINE=ntgcalls exige ASSISTANT_MODE=gotd (a conta assistente continua gotd; recebido ASSISTANT_MODE=%q)", cfg.AssistantMode)
 	}
 	// Bundled ffmpeg support: when FFMPEG_PATH/FFPROBE_PATH are not set
 	// explicitly, prefer project-local binaries (see scripts/fetch-ffmpeg.sh).

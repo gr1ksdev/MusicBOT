@@ -94,6 +94,7 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 | `TYPETUBE_API_KEY` | — | Chave TypeTube (reserva de busca/resolve/download) |
 | `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
 | `ASSISTANT_MODE` | auto | `gotd` (WebRTC, VC interativa), `rtmp` (ffmpeg via chave de transmissão, só ouvintes) ou `dryrun` (sem áudio) |
+| `VOICE_ENGINE` | `gotd` | Quem negocia/transmite a call no modo gotd: `gotd` (pion, Go puro) ou `ntgcalls` (lib nativa, join rápido; exige build com tag, ver abaixo) |
 | `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
 | `APP_URL` | — | URL pública HTTPS no modo webhook (endpoint: `APP_URL/telegram/webhook`) |
 | `PORT` | `8000` | Porta interna do servidor webhook (atrás de proxy/túnel para o `APP_URL`) |
@@ -116,6 +117,41 @@ bot.exemplo.com {
 ```
 
 Depois é só subir com `MODE=webhook APP_URL=https://bot.exemplo.com ./musicbot`. Sem `MODE` (ou `MODE=polling`), o comportamento atual é mantido.
+
+## Motor NTgCalls (join rápido)
+
+Em algumas redes o join WebRTC do gotd/pion demora muito (medido: ~25s com a
+música já em cache, tentativas de ICE estourando timeout). O motor
+**NTgCalls** (lib nativa oficial, a mesma dos bots de música em produção)
+negocia a call no lugar do pion; a conta assistente, a sessão e toda a
+sinalização MTProto continuam no gotd. Pause/resume/skip/stop/seek,
+join em paralelo e prefetch funcionam igual.
+
+Pré-requisitos: Go, gcc e `unzip`/`curl`/`sha256sum`. A lib é baixada de
+versão **fixada** (v2.2.5, shared, com checksum conferido) para
+`third_party/ntgcalls/` — nunca vai pro Git:
+
+```bash
+./scripts/fetch-ntgcalls.sh
+VOICE_ENGINE=ntgcalls CGO_ENABLED=1 go run -tags ntgcalls ./cmd/bot
+```
+
+Sem a tag `ntgcalls` o build continua Go puro/estático, e
+`VOICE_ENGINE=ntgcalls` num binário sem a tag **falha na subida** com
+instruções (nunca cai pro gotd em silêncio). Pra voltar: `VOICE_ENGINE=gotd`
+(ou remova a variável) e rode do jeito normal.
+
+No Docker: `docker build --build-arg WITH_NTGCALLS=1 .` e rode com
+`-e VOICE_ENGINE=ntgcalls`. O build padrão (sem o arg) não muda.
+
+O log mostra a duração do join em partes (`joined voice chat (ntgcalls)`
+com `join_duration`, `join_rpc_duration`, `connect_duration`) pra comparar
+com o motor gotd no mesmo grupo/música em cache. Falha final de join
+continua WARN no log + erro no painel.
+
+Limitações: Linux amd64/arm64 (glibc); a lib é LGPL-3.0 e entra como link
+dinâmico (`.so`); o teto de qualidade de "participante comum" da call
+continua — o ganho é entrar rápido, não milagre de áudio.
 
 ## Modo RTMP (plano B)
 

@@ -10,6 +10,7 @@ São dois eixos independentes:
 |---|---|---|
 | `MODE` | `polling` (padrão), `webhook` | Como os updates do Telegram chegam (alias: `APP_MODE`) |
 | `ASSISTANT_MODE` | `gotd` (padrão se houver credenciais), `rtmp`, `dryrun` | Como o áudio chega ao voice chat |
+| `VOICE_ENGINE` | `gotd` (padrão), `ntgcalls` | Quem negocia/transmite a call no modo gotd; `ntgcalls` exige build `-tags ntgcalls` + lib nativa |
 
 Combinações válidas:
 
@@ -17,6 +18,7 @@ Combinações válidas:
 - `MODE=webhook` + `ASSISTANT_MODE=gotd` → produção com push de updates e VC interativa.
 - `ASSISTANT_MODE=rtmp` → publica via chave de transmissão (vídeo+AAC); todo mundo só ouve. Exige assistente admin com permissão de gerenciar chamadas.
 - `ASSISTANT_MODE=dryrun` → fila/download/painel funcionam, nenhum áudio real sai (sem credenciais do assistente).
+- `ASSISTANT_MODE=gotd` + `VOICE_ENGINE=ntgcalls` → mesma VC interativa, mas quem negocia/transmite é a lib nativa NTgCalls (join rápido onde o ICE do pion demora); conta/sessão/sinalização continuam gotd. Build: `./scripts/fetch-ntgcalls.sh` (lib v2.2.5 fixada, checksum) + `CGO_ENABLED=1 go run -tags ntgcalls ./cmd/bot`; Docker: `--build-arg WITH_NTGCALLS=1`. Sem a tag, `VOICE_ENGINE=ntgcalls` falha na subida (sem fallback silencioso). Voltar: `VOICE_ENGINE=gotd`.
 
 ## 2. Variáveis de ambiente
 
@@ -33,6 +35,7 @@ Combinações válidas:
 | `APP_URL` (alias `WEBHOOK_URL`) | — | no webhook | URL pública HTTPS; endpoint vira `APP_URL/telegram/webhook` |
 | `PORT` | `8000` | no webhook | Porta interna do servidor webhook (atrás de proxy/túnel) |
 | `ASSISTANT_MODE` | auto | não | `gotd`, `rtmp` ou `dryrun` |
+| `VOICE_ENGINE` | `gotd` | não | `gotd` (pion, Go puro) ou `ntgcalls` (nativo, CGO+tag; só com `ASSISTANT_MODE=gotd`) |
 | `TELEGRAM_APP_ID` (alias `APP_ID`) | — | gotd/rtmp | `api_id` do my.telegram.org |
 | `TELEGRAM_APP_HASH` (alias `APP_HASH`) | — | gotd/rtmp | `api_hash` correspondente |
 | `TELEGRAM_ASSISTANT_PHONE` (alias `ASSISTANT_PHONE`) | — (pergunta no terminal) | gotd/rtmp (1º login) | Número da conta assistente, formato internacional |

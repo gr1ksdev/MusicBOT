@@ -1,0 +1,247 @@
+package assistant
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gotd/td/tg"
+
+	"musicbot/internal/player"
+)
+
+func TestExtractConnectionParams(t *testing.T) {
+	updates := &tg.Updates{Updates: []tg.UpdateClass{
+		&tg.UpdateGroupCallConnection{Presentation: true, Params: tg.DataJSON{Data: "presentation"}},
+		&tg.UpdateGroupCallConnection{Params: tg.DataJSON{Data: `{"transport":{}}`}},
+	}}
+	params, found := extractConnectionParams(updates)
+	if !found || params != `{"transport":{}}` {
+		t.Fatalf("params=%q found=%v", params, found)
+	}
+	if _, found := extractConnectionParams(&tg.Updates{}); found {
+		t.Fatal("expected not found on empty updates")
+	}
+	if _, found := extractConnectionParams(nil); found {
+		t.Fatal("expected not found on nil")
+	}
+}
+
+func TestParseJoinSSRC(t *testing.T) {
+	if got := parseJoinSSRC(`{"ssrc":12345,"ufrag":"x"}`); got != 12345 {
+		t.Fatalf("ssrc=%d", got)
+	}
+	if got := parseJoinSSRC(`not json`); got != 0 {
+		t.Fatalf("ssrc=%d, want 0", got)
+	}
+	if got := parseJoinSSRC(`{}`); got != 0 {
+		t.Fatalf("ssrc=%d, want 0", got)
+	}
+}
+
+func TestBuildNTGPCMArgs(t *testing.T) {
+	args := strings.Join(buildNTGPCMArgs("song.mp3", 0), " ")
+	for _, want := range []string{"-i song.mp3", "-ac 2", "-ar 48000", "-f s16le", "pipe:1"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("args %q missing %q", args, want)
+		}
+	}
+	if strings.Contains(args, "-ss") {
+		t.Errorf("offset 0 must not seek: %q", args)
+	}
+	args = strings.Join(buildNTGPCMArgs("song.mp3", 90*time.Second), " ")
+	if !strings.Contains(args, "-ss 90.000") {
+		t.Errorf("seek args missing -ss: %q", args)
+	}
+	if ntgFrameBytes != 3840 {
+		t.Errorf("ntgFrameBytes=%d, want 3840 (20ms s16le 48k stereo)", ntgFrameBytes)
+	}
+}
+
+func TestNewVoiceSessionGotdAndUnknown(t *testing.T) {
+	base := &GotdSession{}
+	voice, err := NewVoiceSession(base, EngineGotd, slog.Default())
+	if err != nil || voice != player.VoiceSession(base) {
+		t.Fatalf("gotd engine: voice=%v err=%v", voice, err)
+	}
+	if _, err := NewVoiceSession(base, "bogus", slog.Default()); err == nil {
+		t.Fatal("unknown engine must error")
+	}
+}
+
+// fakeNTGEngine records calls; no native lib, no call.
+type fakeNTGEngine struct {
+	mu       sync.Mutex
+	frames   int
+	frameLen int
+	paused   int
+	resumed  int
+	stopped  int
+	cb       func(chatID int64, state ntgConnectionState)
+}
+
+func (f *fakeNTGEngine) CreateCall(int64) (string, error) { return `{"ssrc":1}`, nil }
+func (f *fakeNTGEngine) SetExternalSource(int64, uint32, uint8) error {
+	return nil
+}
+func (f *fakeNTGEngine) Connect(int64, string) error { return nil }
+func (f *fakeNTGEngine) SendFrame(_ int64, pcm []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.frames++
+	f.frameLen = len(pcm)
+	return nil
+}
+func (f *fakeNTGEngine) Pause(int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.paused++
+	return nil
+}
+func (f *fakeNTGEngine) Resume(int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumed++
+	return nil
+}
+func (f *fakeNTGEngine) Stop(int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped++
+	return nil
+}
+func (f *fakeNTGEngine) OnConnectionChange(cb func(chatID int64, state ntgConnectionState)) {
+	f.cb = cb
+}
+func (f *fakeNTGEngine) Version() string { return "fake" }
+func (f *fakeNTGEngine) Close()          {}
+
+type fakeCtl struct {
+	mu     sync.Mutex
+	paused bool
+	skip   bool
+	stop   bool
+	seeks  chan time.Duration
+}
+
+func newFakeCtl() *fakeCtl { return &fakeCtl{seeks: make(chan time.Duration, 4)} }
+func (c *fakeCtl) Paused() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.paused
+}
+func (c *fakeCtl) setPaused(v bool) {
+	c.mu.Lock()
+	c.paused = v
+	c.mu.Unlock()
+}
+func (c *fakeCtl) TakeSkip() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.skip
+	c.skip = false
+	return v
+}
+func (c *fakeCtl) TakeStop() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.stop
+	c.stop = false
+	return v
+}
+func (c *fakeCtl) Seeks() <-chan time.Duration { return c.seeks }
+
+// Publish with a fake engine and a script standing in for ffmpeg that
+// emits a fixed amount of PCM: frames must be whole 20ms chunks and
+// the track must end cleanly.
+func TestNTGPublishFeedsWholeFramesAndEnds(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-ffmpeg.sh")
+	// 10 frames worth of PCM, ignoring args.
+	body := "#!/bin/sh\nhead -c 38400 /dev/zero\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := &GotdSession{ffmpegPath: script, ffprobePath: "ffprobe"}
+	eng := &fakeNTGEngine{}
+	s := newNTGSession(base, eng, slog.Default())
+	ref := player.ChatRef{ID: -1001}
+	s.joined = &ref
+
+	oc, err := s.Publish(context.Background(), ref,
+		&player.PreparedTrack{Title: "t", FilePath: "x.mp3", Duration: 200 * time.Millisecond},
+		newFakeCtl())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oc != player.PlayEnded {
+		t.Fatalf("outcome=%v, want PlayEnded", oc)
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.frames != 10 || eng.frameLen != ntgFrameBytes {
+		t.Fatalf("frames=%d len=%d, want 10x%d", eng.frames, eng.frameLen, ntgFrameBytes)
+	}
+}
+
+func TestNTGPublishPauseResumeSkip(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-ffmpeg.sh")
+	// Endless PCM (until killed by context cancel in stopSrc).
+	body := "#!/bin/sh\nwhile :; do head -c 3840 /dev/zero; done\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := &GotdSession{ffmpegPath: script, ffprobePath: "ffprobe"}
+	eng := &fakeNTGEngine{}
+	s := newNTGSession(base, eng, slog.Default())
+	ref := player.ChatRef{ID: -1001}
+	s.joined = &ref
+	ctl := newFakeCtl()
+
+	done := make(chan player.PlayOutcome, 1)
+	go func() {
+		oc, _ := s.Publish(context.Background(), ref,
+			&player.PreparedTrack{Title: "t", FilePath: "x.mp3", Duration: time.Hour}, ctl)
+		done <- oc
+	}()
+	time.Sleep(150 * time.Millisecond)
+	ctl.setPaused(true)
+	time.Sleep(150 * time.Millisecond)
+	ctl.setPaused(false)
+	time.Sleep(150 * time.Millisecond)
+	ctl.mu.Lock()
+	ctl.skip = true
+	ctl.mu.Unlock()
+
+	select {
+	case oc := <-done:
+		if oc != player.PlaySkipped {
+			t.Fatalf("outcome=%v, want PlaySkipped", oc)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Publish did not return after skip")
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.paused != 1 || eng.resumed != 1 {
+		t.Fatalf("paused=%d resumed=%d, want 1/1", eng.paused, eng.resumed)
+	}
+	if eng.frames == 0 {
+		t.Fatal("expected some frames before skip")
+	}
+}
+
+func TestNTGPublishRequiresJoined(t *testing.T) {
+	s := newNTGSession(&GotdSession{}, &fakeNTGEngine{}, slog.Default())
+	_, err := s.Publish(context.Background(), player.ChatRef{ID: 1},
+		&player.PreparedTrack{}, newFakeCtl())
+	if err == nil {
+		t.Fatal("Publish without join must error")
+	}
+}

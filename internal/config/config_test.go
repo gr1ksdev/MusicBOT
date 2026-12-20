@@ -141,3 +141,35 @@ func TestFirstExecutable(t *testing.T) {
 		t.Errorf("firstExecutable with missing first = %q, want %q", got, exec)
 	}
 }
+
+func TestLoadVoiceEngine(t *testing.T) {
+	t.Setenv("ASSISTANT_MODE", "gotd")
+	t.Setenv("VOICE_ENGINE", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VoiceEngine != "gotd" {
+		t.Errorf("VoiceEngine = %q, want gotd default", cfg.VoiceEngine)
+	}
+
+	t.Setenv("VOICE_ENGINE", "NTgCalls")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VoiceEngine != "ntgcalls" {
+		t.Errorf("VoiceEngine = %q, want ntgcalls", cfg.VoiceEngine)
+	}
+
+	t.Setenv("VOICE_ENGINE", "bogus")
+	if _, err := Load(); err == nil {
+		t.Error("bogus VOICE_ENGINE must error")
+	}
+
+	t.Setenv("VOICE_ENGINE", "ntgcalls")
+	t.Setenv("ASSISTANT_MODE", "rtmp")
+	if _, err := Load(); err == nil {
+		t.Error("ntgcalls + rtmp must error")
+	}
+}

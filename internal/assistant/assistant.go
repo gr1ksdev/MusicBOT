@@ -33,7 +33,7 @@ import (
 
 var (
 	ErrNoActiveCall = errors.New("no active voice chat in this group (an admin must start one first)")
-	ErrBusy         = errors.New("assistant is already in another voice chat")
+	ErrBusy         = player.ErrVoiceBusy
 	ErrNotConnected = errors.New("assistant account is not connected")
 	ErrChatNotFound = errors.New("chat not found in assistant dialogs (assistant must join the group first)")
 )
@@ -506,6 +506,21 @@ func (t *terminalLoginIO) password(label string) (string, error) {
 // Ready reports whether the account is logged in and usable.
 func (s *GotdSession) Ready() bool { return s.ready.get() }
 
+const joinAttempts = 4
+
+// joinAttemptTimeout bounds one ICE join attempt. The first attempt
+// tends to hang for its whole budget on NAT/STUN warm-up while a retry
+// connects in seconds (observed in production logs: attempt 1 burned
+// the full 12s, attempt 2 joined in ~4s), so fail the first one fast
+// at 6s and keep the full 12s of slack for the retries that actually
+// connect. Total attempts are unchanged.
+func joinAttemptTimeout(attempt int) time.Duration {
+	if attempt <= 1 {
+		return 6 * time.Second
+	}
+	return 12 * time.Second
+}
+
 // Join enters the active voice chat of ref using the assistant account.
 func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 	if err := s.waitReady(ctx); err != nil {
@@ -543,13 +558,9 @@ func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 	// fully leaving (with a fresh context) between attempts to reset
 	// the underlying PeerConnection before re-joining.
 	var lastErr error
-	// Short per-attempt timeout: on this network the first ICE attempt
-	// tends to hang until the gotd-internal 30s deadline while a retry
-	// connects in seconds (NAT/STUN warm-up). Failing fast at 12s and
-	// retrying is much cheaper than waiting out the full 30s.
-	for attempt := 1; attempt <= 4; attempt++ {
+	for attempt := 1; attempt <= joinAttempts; attempt++ {
 		started := time.Now()
-		joinCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		joinCtx, cancel := context.WithTimeout(ctx, joinAttemptTimeout(attempt))
 		err := s.groupCall.Join(joinCtx, call, joinAs)
 		cancel()
 		if err == nil {
@@ -557,11 +568,17 @@ func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 			break
 		}
 		lastErr = err
-		s.logger.Warn("group call join attempt failed", "attempt", attempt, "chat_id", ref.ID, "duration", time.Since(started).String(), "error", err)
+		if attempt < joinAttempts {
+			// Intermediate failure that a retry may recover: INFO, not
+			// WARN — this is the expected NAT/STUN warm-up path, not an
+			// error the operator must act on. The final failure below
+			// stays WARN.
+			s.logger.Info("group call join attempt retrying", "attempt", attempt, "chat_id", ref.ID, "duration", time.Since(started).String(), "error", err)
+		}
 		leaveCtx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_ = s.groupCall.Leave(leaveCtx)
 		lcancel()
-		if attempt < 4 {
+		if attempt < joinAttempts {
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("join group call: %w", ctx.Err())
@@ -570,6 +587,10 @@ func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 		}
 	}
 	if lastErr != nil {
+		// All attempts failed: this IS a real failure to enter the
+		// call — keep it loud (WARN here, plus the player's
+		// "voice join failed" WARN and the panel error).
+		s.logger.Warn("group call join failed", "attempts", joinAttempts, "chat_id", ref.ID, "error", lastErr)
 		return fmt.Errorf("join group call: %w", lastErr)
 	}
 	s.mu.Lock()

@@ -162,6 +162,12 @@ type Snapshot struct {
 
 var ErrNothingPlaying = errors.New("nothing playing")
 
+// ErrVoiceBusy is returned by a VoiceSession Join when the assistant
+// account is already in another chat's voice chat. A speculative
+// pre-join (started during Resolve) that fails with it is retried once
+// the worker actually owns the single-call slot.
+var ErrVoiceBusy = errors.New("assistant is already in another voice chat")
+
 const (
 	frameDuration     = 20 * time.Millisecond
 	samplesPerFrame   = 960 // 48000 * 0.020
@@ -286,6 +292,94 @@ func (p *ChatPlayer) signalWake() {
 	}
 }
 
+type prefetchResult struct {
+	prepared *PreparedTrack
+	err      error
+}
+
+// maybePrefetch starts preparing (downloading/caching) the queue-front
+// track in the background while another track plays. Only the next
+// track is ever prefetched — never the whole queue — so quota spend is
+// at most one track ahead. A prefetch error only logs; the track is
+// prepared again for real when its turn comes.
+func (p *ChatPlayer) maybePrefetch() {
+	m := p.manager
+	p.mu.Lock()
+	if p.current == nil || len(p.queue) == 0 || p.stopReq {
+		p.mu.Unlock()
+		return
+	}
+	next := p.queue[0]
+	if p.pfEntry != nil {
+		// A prefetch is already running. Keep it if its entry is still
+		// queued (it may no longer be the front after a loop repeat —
+		// the file lands in cache either way); drop it if the entry
+		// left the queue (stop/skip-while-idle).
+		stillQueued := p.pfEntry == p.currentEntry
+		for _, e := range p.queue {
+			if e == p.pfEntry {
+				stillQueued = true
+				break
+			}
+		}
+		if stillQueued {
+			p.mu.Unlock()
+			return
+		}
+		p.pfCancel()
+		p.pfEntry, p.pfCancel, p.pfDone = nil, nil, nil
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	done := make(chan prefetchResult, 1)
+	p.pfEntry, p.pfCancel, p.pfDone = next, cancel, done
+	p.mu.Unlock()
+
+	m.logger.Info("prefetching next track", "chat_id", p.ref.ID, "title", next.Title)
+	go func() {
+		prepared, err := m.preparer.Prepare(ctx, next)
+		if err != nil && ctx.Err() != nil {
+			// Cancelled by stop/shutdown: expected, not an error.
+			m.logger.Info("prefetch cancelled", "chat_id", p.ref.ID, "title", next.Title)
+		} else if err != nil {
+			// Not fatal: playback of the current track is unaffected
+			// and the track retries when its turn comes. Still WARN —
+			// a download failure is worth seeing, not hiding.
+			m.logger.Warn("prefetch failed; will retry when track plays", "chat_id", p.ref.ID, "title", next.Title, "error", err)
+		} else {
+			m.logger.Info("prefetch ready", "chat_id", p.ref.ID, "title", prepared.Title)
+		}
+		done <- prefetchResult{prepared: prepared, err: err}
+	}()
+}
+
+// cancelPrefetch aborts any in-flight prefetch (stop/shutdown).
+func (p *ChatPlayer) cancelPrefetch() {
+	p.mu.Lock()
+	cancel := p.pfCancel
+	p.pfEntry, p.pfCancel, p.pfDone = nil, nil, nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// takePrefetch returns the in-flight prefetch result channel when it
+// matches entry (same pointer, or same cache key for a duplicate
+// request of the same song), so the track is never prepared twice.
+func (p *ChatPlayer) takePrefetch(entry *QueueEntry) chan prefetchResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pfEntry == nil {
+		return nil
+	}
+	if p.pfEntry == entry || (entry.CacheKey != "" && p.pfEntry.CacheKey == entry.CacheKey) {
+		done := p.pfDone
+		p.pfEntry, p.pfCancel, p.pfDone = nil, nil, nil
+		return done
+	}
+	return nil
+}
+
 // Enqueue resolves input, appends it to the chat queue and returns the
 // 1-based position (1 = playing/next-up front semantics: position counts
 // queued entries after the currently-playing one).
@@ -293,14 +387,26 @@ func (p *ChatPlayer) signalWake() {
 // it to the chat queue. It returns a snapshot, the 1-based queue position
 // of the first added entry, and how many entries were added.
 func (m *Manager) Enqueue(ctx context.Context, ref ChatRef, input, requestedByName string, requestedByID int64) (Snapshot, int, int, error) {
+	p := m.getOrCreate(ref)
+
+	// Speculative pre-join: when nothing is playing or queued, start
+	// entering the voice chat NOW, concurrently with Resolve+Prepare.
+	// The ICE negotiation (which can burn a full first attempt on
+	// NAT/STUN warm-up) then hides behind the search/download instead
+	// of adding to the wait after the track is ready. The claim is
+	// released if Resolve fails, leaving the call again when nobody
+	// else claimed the join.
+	prejoin := p.claimPrejoin()
+
 	entries, err := m.preparer.Resolve(ctx, input, requestedByName, requestedByID)
 	if err != nil {
+		p.releasePrejoin(prejoin)
 		return Snapshot{}, 0, 0, err
 	}
 	if len(entries) == 0 {
+		p.releasePrejoin(prejoin)
 		return Snapshot{}, 0, 0, fmt.Errorf("nenhuma música encontrada para %q", input)
 	}
-	p := m.getOrCreate(ref)
 	p.mu.Lock()
 	pos := len(p.queue) + 1
 	p.queue = append(p.queue, entries...)
@@ -311,15 +417,126 @@ func (m *Manager) Enqueue(ctx context.Context, ref ChatRef, input, requestedByNa
 		p.generation++
 	}
 	p.mu.Unlock()
+	// The worker (new or already running) owns the join from here.
+	p.releasePrejoin(prejoin)
 
 	if start {
 		go p.run()
 	} else {
 		p.signalWake()
+		// Something is already playing: prefetch the queue front (the
+		// next track) right away if it is not prepared yet.
+		p.maybePrefetch()
 	}
 	snap := p.Snapshot()
 	p.notify(snap)
 	return snap, pos, len(entries), nil
+}
+
+// joinFuture is an in-flight speculative Join started by Enqueue.
+type joinFuture struct {
+	done   chan error
+	cancel context.CancelFunc
+	refs   int  // Enqueue claims not yet released (guarded by ChatPlayer.mu)
+	taken  bool // consumed by the worker (guarded by ChatPlayer.mu)
+}
+
+// claimPrejoin starts (or claims) a speculative join when the player is
+// idle with an empty queue. Returns nil when a worker is already
+// running (it either is joined already or will join itself).
+func (p *ChatPlayer) claimPrejoin() *joinFuture {
+	m := p.manager
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.running || len(p.queue) > 0 || p.currentEntry != nil {
+		return nil
+	}
+	if p.prejoin != nil {
+		p.prejoin.refs++
+		return p.prejoin
+	}
+	joinCtx, cancel := context.WithTimeout(m.ctx, 150*time.Second)
+	f := &joinFuture{done: make(chan error, 1), cancel: cancel, refs: 1}
+	p.prejoin = f
+	ref := p.ref // capture under lock: ref.Username may be updated later
+	m.logger.Info("joining voice chat (parallel with search/download)", "chat_id", ref.ID)
+	go func() {
+		err := m.voice.Join(joinCtx, ref)
+		cancel()
+		f.done <- err
+	}()
+	return f
+}
+
+// releasePrejoin drops one Enqueue claim. When the last claim goes away
+// and the worker never consumed the join (Resolve failed, nothing will
+// play), the join is cancelled and, if it had already connected, the
+// assistant leaves again instead of sitting in a silent call.
+func (p *ChatPlayer) releasePrejoin(f *joinFuture) {
+	if f == nil {
+		return
+	}
+	p.mu.Lock()
+	f.refs--
+	orphan := f.refs <= 0 && !f.taken && p.prejoin == f && !p.running && len(p.queue) == 0
+	if orphan {
+		p.prejoin = nil
+	}
+	p.mu.Unlock()
+	if !orphan {
+		return
+	}
+	f.cancel()
+	if err := <-f.done; err == nil {
+		leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = p.manager.voice.Leave(leaveCtx, p.ref)
+		cancel()
+		p.manager.logger.Info("left voice chat (nothing to play)", "chat_id", p.ref.ID)
+	}
+}
+
+// takePrejoin hands the speculative join to the worker, if any.
+func (p *ChatPlayer) takePrejoin() *joinFuture {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	f := p.prejoin
+	if f != nil {
+		f.taken = true
+		p.prejoin = nil
+	}
+	return f
+}
+
+// discardPrejoin cancels a speculative join nobody consumed and leaves
+// the call if it had already connected.
+func (p *ChatPlayer) discardPrejoin(f *joinFuture) {
+	if f == nil {
+		return
+	}
+	f.cancel()
+	if err := <-f.done; err == nil {
+		leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = p.manager.voice.Leave(leaveCtx, p.ref)
+		cancel()
+	}
+}
+
+// startJoin launches a voice-chat join in the background and returns
+// its result channel, so it overlaps the track download.
+func (p *ChatPlayer) startJoin(ctx context.Context) chan error {
+	m := p.manager
+	done := make(chan error, 1)
+	p.mu.Lock()
+	ref := p.ref
+	p.mu.Unlock()
+	m.logger.Info("joining voice chat (parallel with download)", "chat_id", ref.ID)
+	go func() {
+		joinCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
+		err := m.voice.Join(joinCtx, ref)
+		cancel()
+		done <- err
+	}()
+	return done
 }
 
 func (m *Manager) Snapshot(ref ChatRef) (Snapshot, bool) {
@@ -426,6 +643,7 @@ func (m *Manager) Stop(ref ChatRef) (Snapshot, bool) {
 	p.skipReq = true
 	p.paused = false
 	p.mu.Unlock()
+	p.cancelPrefetch()
 	p.signalWake()
 	snap := p.Snapshot()
 	p.notify(snap)
@@ -463,6 +681,17 @@ type ChatPlayer struct {
 	position     time.Duration
 	seeks        chan time.Duration
 	wake         chan struct{} // buffered(1) signal: new work / stop while idle-waiting
+
+	// prejoin is a speculative voice-chat join started by Enqueue,
+	// concurrent with Resolve+Prepare; consumed by the worker.
+	prejoin *joinFuture
+
+	// Prefetch of the next queued track (download/cache only), started
+	// while the current track plays so skip/track-end never waits on a
+	// download. Guarded by mu; the result arrives on pfDone.
+	pfEntry  *QueueEntry
+	pfCancel context.CancelFunc
+	pfDone   chan prefetchResult
 
 	// RTP counters: only touched by the worker goroutine that owns playback.
 	seq     uint16
@@ -563,10 +792,16 @@ func (p *ChatPlayer) run() {
 	m := p.manager
 	ctx := m.ctx
 
+	// Speculative join started by Enqueue, concurrent with
+	// Resolve+Prepare. Consumed on the first track that needs it.
+	prejoin := p.takePrejoin()
+	joined := false
+
 	// One active call at a time (single assistant account in the MVP).
 	select {
 	case m.slots <- struct{}{}:
 	case <-ctx.Done():
+		p.discardPrejoin(prejoin)
 		p.mu.Lock()
 		p.running = false
 		p.mu.Unlock()
@@ -574,8 +809,14 @@ func (p *ChatPlayer) run() {
 	}
 	defer func() { <-m.slots }()
 
-	joined := false
 	defer func() {
+		p.cancelPrefetch()
+		if prejoin != nil {
+			// Never consumed (stop/shutdown before the first track):
+			// do not leave the assistant sitting in a silent call.
+			p.discardPrejoin(prejoin)
+			prejoin = nil
+		}
 		p.mu.Lock()
 		p.state = StateIdle
 		p.current = nil
@@ -644,12 +885,66 @@ func (p *ChatPlayer) run() {
 		p.mu.Unlock()
 		p.notify(p.Snapshot())
 
-		// Download/validate BEFORE joining: joining first can take a
-		// minute of ICE retries, during which the resolved stream URL
-		// ages and the user sits in a silent call. Preparing first also
-		// means a failed join retry hits the download cache.
-		prepared, err := m.preparer.Prepare(ctx, entry)
+		// Join and download CONCURRENTLY: the ICE negotiation (first
+		// attempt often burns its whole timeout on NAT/STUN warm-up)
+		// hides behind the search/download instead of adding to the
+		// wait after the track is ready. The join may already be in
+		// flight from Enqueue (prejoin, started during Resolve).
+		var joinDone chan error
+		joinWasPrejoin := false
+		if !joined {
+			if prejoin != nil {
+				joinDone = prejoin.done
+				joinWasPrejoin = true
+				prejoin = nil
+			} else {
+				joinDone = p.startJoin(ctx)
+			}
+		}
+
+		// A prefetched next track is already downloaded (or in
+		// flight): consume that instead of preparing twice. A failed
+		// prefetch retries here, on the track's actual turn.
+		var prepared *PreparedTrack
+		var err error
+		if pfDone := p.takePrefetch(entry); pfDone != nil {
+			res := <-pfDone
+			prepared, err = res.prepared, res.err
+			if err != nil {
+				p.mu.Lock()
+				abandon := p.stopReq || p.skipReq
+				p.mu.Unlock()
+				if !abandon && ctx.Err() == nil {
+					prepared, err = m.preparer.Prepare(ctx, entry)
+				}
+			}
+		} else {
+			prepared, err = m.preparer.Prepare(ctx, entry)
+		}
 		if err != nil {
+			// Track failed: still collect the join result. Keep the
+			// call only if more tracks are queued; otherwise leave
+			// instead of sitting in a silent call.
+			if joinDone != nil {
+				if jerr := <-joinDone; jerr == nil {
+					joined = true
+					p.resetRTPCounters()
+					p.mu.Lock()
+					more := len(p.queue) > 0 && !p.stopReq
+					p.mu.Unlock()
+					if !more {
+						leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						_ = m.voice.Leave(leaveCtx, p.ref)
+						cancel()
+						joined = false
+						m.logger.Info("left voice chat (track failed, queue empty)", "chat_id", p.ref.ID)
+					}
+				} else {
+					// Final join failure stays visible even though the
+					// track failed first.
+					m.logger.Warn("voice join failed", "chat_id", p.ref.ID, "error", jerr)
+				}
+			}
 			p.mu.Lock()
 			p.currentEntry = nil
 			p.lastErr = err.Error()
@@ -686,13 +981,20 @@ func (p *ChatPlayer) run() {
 			}
 		}
 
-		if !joined {
-			joinCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
-			err := m.voice.Join(joinCtx, p.ref)
-			cancel()
+		if joinDone != nil {
+			err := <-joinDone
+			if err != nil && joinWasPrejoin && errors.Is(err, ErrVoiceBusy) {
+				// The speculative join raced another chat's call and
+				// lost; this worker now owns the single-call slot, so
+				// retry the join for real.
+				m.logger.Info("prejoin lost to another call; joining now", "chat_id", p.ref.ID)
+				err = <-p.startJoin(ctx)
+			}
 			if err != nil {
-				// Put the track back at the front and stop the worker.
-				// A human can start the voice chat and use /resume.
+				// Final join failure: WARN in the log and lastErr in
+				// the panel — never masked. Put the track back at the
+				// front and stop the worker; a human can start the
+				// voice chat and use /resume.
 				p.mu.Lock()
 				p.queue = append([]*QueueEntry{entry}, p.queue...)
 				p.currentEntry = nil
@@ -706,12 +1008,7 @@ func (p *ChatPlayer) run() {
 				return
 			}
 			joined = true
-			// Fresh RTP counters for this call session only.
-			var b [6]byte
-			_, _ = rand.Read(b[:])
-			p.seq = binary.BigEndian.Uint16(b[0:2])
-			p.ts = binary.BigEndian.Uint32(b[2:6])
-			p.prevSil = true
+			p.resetRTPCounters()
 		}
 
 		p.mu.Lock()
@@ -742,6 +1039,10 @@ func (p *ChatPlayer) run() {
 		}
 		p.mu.Unlock()
 		p.notify(p.Snapshot())
+
+		// Download the next track while this one plays, so the
+		// transition (natural end or skip) never waits on a download.
+		p.maybePrefetch()
 
 		oc, playErr := p.playTrack(ctx, entry, prepared, preProducer)
 		if preCancel != nil {
@@ -798,6 +1099,16 @@ func (p *ChatPlayer) run() {
 			continue
 		}
 	}
+}
+
+// resetRTPCounters starts fresh RTP sequence/timestamp for a new call
+// session. Worker goroutine only.
+func (p *ChatPlayer) resetRTPCounters() {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	p.seq = binary.BigEndian.Uint16(b[0:2])
+	p.ts = binary.BigEndian.Uint32(b[2:6])
+	p.prevSil = true
 }
 
 var errVoiceWrite = errors.New("voice write failed")

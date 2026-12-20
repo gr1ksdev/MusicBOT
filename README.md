@@ -23,7 +23,7 @@ Bot de grupo do Telegram que toca música no **voice chat** usando:
   → gotd transmite no voice chat
 ```
 
-A fila é resolvida (metadados) já no pedido, mas o **download da próxima só começa quando a atual termina**; entre faixas o assistente **fica na call** (keep-alive de 10 min) para não pagar o join de novo. Pausa, seek e troca de faixa emitem frames de silêncio para não congelar o relógio RTP; pular uma faixa pausada já começa a próxima tocando.
+O **join na call começa já no `/play`, em paralelo** com a busca e o download (o aquecimento do ICE fica escondido atrás deles), e a **próxima faixa da fila é baixada em segundo plano enquanto a atual toca** (prefetch de uma faixa só), então troca/skip não espera download. Entre sessões o assistente **fica na call** (keep-alive de 10 min) para não pagar o join de novo. Pausa, seek e troca de faixa emitem frames de silêncio para não congelar o relógio RTP; pular uma faixa pausada já começa a próxima tocando.
 
 ```text
 ┌─ Grupo (supergrupo + voice chat ativo)

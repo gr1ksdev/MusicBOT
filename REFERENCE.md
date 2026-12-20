@@ -76,10 +76,15 @@ Comportamentos de UX importantes:
 /play
   → status "🔍 Searching... Converting..."
   → Fallen busca o texto no YouTube e resolve links Spotify/Apple/SoundCloud/etc.; link do YouTube resolve na TypeTube
+  → join WebRTC começa JÁ no /play, em paralelo com busca+download
+     (até 4 tentativas: 1ª de 6s — tende a travar no warm-up NAT/STUN —,
+     demais de 12s, Leave entre elas; falha intermediária é INFO
+     "join attempt retrying", falha final é WARN + erro no painel)
   → worker: baixa completo tentando a Fallen primeiro (reserva TypeTube em quota/429/5xx/timeout/rede)
      (.part → valida ffprobe → cache/<chave>-fallen.mp3 ou cache/<chave>.webm|.m4a|...)
   → produtor ffmpeg sobe JÁ durante o join (frames bufferizam no canal)
-  → join WebRTC (até 4 tentativas de 12s, Leave entre elas)
+  → tocando: a próxima da fila baixa em segundo plano (prefetch de uma
+     faixa só; erro só loga WARN e tenta de novo na vez dela)
   → sender: 1 pacote Opus RTP a cada 20ms (seq/timestamp contínuos na sessão;
      silêncio em pause/buffering/transição)
   → fila vazia: keep-alive de 10 min na call (acorda no próximo /play;
@@ -117,7 +122,10 @@ Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTA
 | `music bot iniciado (polling\|webhook)` | Updates fluindo |
 | `downloading track ... percent/speed_kbps` | Download em andamento (a cada ≥10%) |
 | `track prepared` | Download validado e em cache |
-| `group call join attempt failed` | Tentativa de join falhou (retry em seguida) |
+| `group call join attempt retrying` | Tentativa de join falhou, retry em seguida (INFO — caminho esperado do warm-up ICE) |
+| `group call join failed` / `voice join failed` | Todas as tentativas falharam: não entrou na call (WARN + erro no painel; inicie a VC e use `/resume`) |
+| `prefetching next track` / `prefetch ready` | Próxima faixa baixando/baixada em segundo plano |
+| `prefetch failed` | Prefetch falhou (WARN); a faixa tenta de novo na vez dela |
 | `joined voice chat` (`joined RTMP voice chat`) | Conectado/publicando |
 | `playback started (first music frame)` | Áudio fluindo de verdade |
 | `pause toggled` / `skip requested` | Cliques/comandos de controle |
@@ -125,7 +133,7 @@ Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTA
 
 ## 9. Troubleshooting rápido
 
-- **Demora pra tocar:** compare os timestamps de `downloading` → `track prepared` → `joined` → `playback started`. Download lento = rede/CDN; join lento = ICE/rede (veja tentativas); pós-join lento = produtor.
+- **Demora pra tocar:** join e download rodam em paralelo, então compare `joining voice chat`/`busca FallenAPI escolheu faixa` → `track prepared` e `joined voice chat` → `playback started`: o que terminar por último é o gargalo. Download lento = rede/CDN; join lento = ICE/rede (veja `join attempt retrying`); pós-join lento = produtor.
 - **Áudio “de lata”/falhado:** CPU disputada ou perda de pacotes no caminho até o SFU. Teste cabo vs Wi-Fi, outra rede/VPS e o modo RTMP como contraste.
 - **“voice chat already active in WebRTC mode” (RTMP):** encerre a VC atual e não abra outra — no RTMP quem cria a chamada é o bot.
 - **Botão sem resposta:** clique em painel antigo é ignorado (use `/now`); a permissão de apagar mensagens do bot só afeta a limpeza de comando/status.

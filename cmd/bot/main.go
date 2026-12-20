@@ -2,8 +2,8 @@
 //
 //   - gotgbot (Bot API) receives commands and inline-button clicks.
 //   - FallenAPI (when FALLEN_API_KEY is set) is the primary provider:
-//     resolves Spotify/Apple/SoundCloud/etc. links and downloads tracks.
-//     TypeTube-Go does text search and is the reserve provider.
+//     searches YouTube by text, resolves Spotify/Apple/SoundCloud/etc.
+//     links and downloads tracks. TypeTube-Go is the reserve provider.
 //   - A dedicated assistant user account connected with gotd (MTProto)
 //     joins the voice chat and speaks.
 //

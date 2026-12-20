@@ -21,7 +21,7 @@ type Config struct {
 	TypeTubeTimeoutMs int
 	// FallenAPI is the primary download/resolve provider when a key is
 	// set; empty key disables it and TypeTube works alone (search +
-	// reserve). Keys come from @FallenApiBot (/apikey).
+	// download). Keys come from @FallenApiBot (/apikey).
 	FallenAPIKey     string
 	FallenAPIURL     string
 	FallenTimeoutMs  int

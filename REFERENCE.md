@@ -26,7 +26,7 @@ Combinações válidas:
 | `FALLEN_API_KEY` | — | não | Chave da FallenAPI via [@FallenApiBot](https://t.me/FallenApiBot) (`/apikey`). Com chave, ela é o provedor **principal**; vazia, fica desligada |
 | `FALLEN_API_URL` | `https://api.onegrab.fun` | não | Base da FallenAPI |
 | `FALLEN_TIMEOUT_MS` | `30000` | não | Timeout das chamadas FallenAPI e do download do CDN |
-| `TYPETUBE_API_KEY` | — | sempre | Chave gratuita via [@TypeTubeBot](https://t.me/TypeTubeBot) — busca por texto + reserva |
+| `TYPETUBE_API_KEY` | — | sempre | Chave gratuita via [@TypeTubeBot](https://t.me/TypeTubeBot) — reserva de busca/resolve/download |
 | `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS) ou `rpc` (TCP persistente da TypeTube) |
 | `TYPETUBE_TIMEOUT_MS` | `30000` | não | Timeout das chamadas TypeTube |
 | `MODE` / `APP_MODE` | `polling` | não | `polling` ou `webhook` (`MODE` tem precedência) |
@@ -75,7 +75,7 @@ Comportamentos de UX importantes:
 ```text
 /play
   → status "🔍 Searching... Converting..."
-  → Fallen resolve links Spotify/Apple/SoundCloud/etc.; texto/YouTube resolve na TypeTube
+  → Fallen busca o texto no YouTube e resolve links Spotify/Apple/SoundCloud/etc.; link do YouTube resolve na TypeTube
   → worker: baixa completo tentando a Fallen primeiro (reserva TypeTube em quota/429/5xx/timeout/rede)
      (.part → valida ffprobe → cache/<chave>-fallen.mp3 ou cache/<chave>.webm|.m4a|...)
   → produtor ffmpeg sobe JÁ durante o join (frames bufferizam no canal)
@@ -86,7 +86,7 @@ Comportamentos de UX importantes:
      /stop ou timeout sai da call)
 ```
 
-- **Provedores:** FallenAPI principal (API do @FallenApiBot, hoje em `api.onegrab.fun`; resolve links das plataformas dela e baixa, inclusive faixa do YouTube; arquivo tende a MP3, então sempre transcodifica). TypeTube é a reserva e faz a busca por texto; nela, a seleção de stream é maior bitrate, Opus primeiro (stream-copy sem perda quando já é Opus 48 kHz estéreo). Erro de link inválido/não encontrado na Fallen **não** gasta chamada na reserva. O `cdnurl` dela costuma ser um link `t.me/...` (arquivo numa mensagem de canal do Telegram): nesse caso quem baixa é a **conta assistente** via MTProto, então ela precisa conseguir acessar esse canal; sem assistente conectado (dryrun) ou sem acesso, cai pra reserva.
+- **Provedores:** FallenAPI principal (API do @FallenApiBot, hoje em `api.onegrab.fun`; busca por texto no YouTube via `/api/search` escolhendo o resultado por pontuação de título/cantor contra a consulta — cover/karaokê/ao vivo/remix penalizados quando não pedidos, e sem nenhum resultado compatível a busca cai pra reserva em vez de tocar música sem relação —, resolve links das plataformas dela e baixa, inclusive faixa do YouTube; arquivo tende a MP3, então sempre transcodifica). TypeTube é a reserva (busca/resolve/download); nela, a seleção de stream é maior bitrate, Opus primeiro (stream-copy sem perda quando já é Opus 48 kHz estéreo). Erro de link inválido/não encontrado na Fallen **não** gasta chamada na reserva. O `cdnurl` dela costuma ser um link `t.me/...` (arquivo numa mensagem de canal do Telegram): nesse caso quem baixa é a **conta assistente** via MTProto, então ela precisa conseguir acessar esse canal; sem assistente conectado (dryrun) ou sem acesso, cai pra reserva.
 - **Cache por provedor:** arquivo da Fallen fica em `<chave>-fallen.mp3`, sem colidir com o arquivo Opus/AAC da TypeTube da mesma faixa; cache antigo da TypeTube continua válido.
 - **Transcode (quando necessário):** Opus 48 kHz estéreo, `OPUS_BITRATE` (192k), `-application audio -compression_level 10`, frames de 20 ms.
 - **Download:** ranges paralelos de 1 MiB (`DOWNLOAD_WORKERS`); arquivos ≤ chunk usariam single-stream — por isso o chunk é pequeno.
@@ -129,7 +129,7 @@ Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTA
 - **Áudio “de lata”/falhado:** CPU disputada ou perda de pacotes no caminho até o SFU. Teste cabo vs Wi-Fi, outra rede/VPS e o modo RTMP como contraste.
 - **“voice chat already active in WebRTC mode” (RTMP):** encerre a VC atual e não abra outra — no RTMP quem cria a chamada é o bot.
 - **Botão sem resposta:** clique em painel antigo é ignorado (use `/now`); a permissão de apagar mensagens do bot só afeta a limpeza de comando/status.
-- **Quota FallenAPI (429):** resolve/download caem automaticamente pra TypeTube (log `FallenAPI falhou... usando TypeTube (reserva)`); confira plano/quota no `@FallenApiBot`. Chave recusada (401/403) não cai pra reserva — corrija `FALLEN_API_KEY`.
+- **Quota FallenAPI (429):** busca/resolve/download caem automaticamente pra TypeTube (log `FallenAPI falhou... usando TypeTube (reserva)`); confira plano/quota no `@FallenApiBot` (`/mykey`). Play de texto = 2 requisições (busca + track). Chave recusada (401/403) não cai pra reserva — corrija `FALLEN_API_KEY`.
 - **Quota TypeTube (429):** plano gratuito = 750/dia e 20/min; veja `@TypeTubeBot`. Playlists resolvem as faixas sob demanda para não estourar de uma vez.
 - **Login travado:** rode no terminal interativo na primeira vez (código/senha são prompts).
 

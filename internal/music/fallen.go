@@ -18,12 +18,14 @@ import (
 	"time"
 )
 
-// FallenAPI is the primary music provider when configured: it resolves
-// links from Spotify/Apple Music/SoundCloud/etc. and downloads tracks
-// (including YouTube ones). TypeTube remains the text-search provider
-// and the reserve/fallback. The API shape below mirrors the integration
-// used by other Telegram music bots (e.g. YukkiMusic):
+// FallenAPI is the primary music provider when configured: it searches
+// YouTube by text, resolves links from Spotify/Apple Music/SoundCloud/
+// etc. and downloads tracks (including YouTube ones). TypeTube is the
+// reserve/fallback. The API shape below follows the official OneGrab
+// docs (https://api.onegrab.fun/docs):
 //
+//	GET {base}/api/search?query=<text>&platform=youtube&limit=10&type=track
+//	                                             -> {"results":[{title,channel,id,url,thumbnail,duration}]}
 //	GET {base}/api/get_url?url=<link>            -> {"results":[{title,id,url,thumbnail,duration}]}
 //	GET {base}/api/track?url=<track>&video=false -> {"cdnurl":"https://..."}
 //
@@ -36,7 +38,8 @@ const (
 	fallenMaxDownloadBytes = 256 << 20 // 256 MiB, generous for a song file
 )
 
-// FallenTrack is one track returned by /api/get_url.
+// FallenTrack is one track returned by /api/get_url or /api/search.
+// For search results Artist carries the result's channel.
 type FallenTrack struct {
 	Title     string
 	ID        string
@@ -139,6 +142,7 @@ type fallenTrackJSON struct {
 	URL       string          `json:"url"`
 	Thumbnail string          `json:"thumbnail"`
 	Artist    string          `json:"artist"`
+	Channel   string          `json:"channel"`
 	Uploader  string          `json:"uploader"`
 	Duration  json.RawMessage `json:"duration"`
 }
@@ -161,14 +165,46 @@ func (c *FallenClient) ResolveURL(ctx context.Context, rawURL string) ([]FallenT
 	if err := c.getJSON(ctx, "get_url", "/api/get_url", rawURL, nil, &resp); err != nil {
 		return nil, err
 	}
-	tracks := make([]FallenTrack, 0, len(resp.Results))
-	for _, r := range resp.Results {
+	tracks := fallenTracksFromResults(resp.Results)
+	if len(tracks) == 0 {
+		return nil, &FallenError{Op: "get_url", msg: "nenhuma faixa retornada para o link"}
+	}
+	return tracks, nil
+}
+
+// Search runs a text search on YouTube via /api/search and returns the
+// results in API order. An empty slice (with nil error) means no match;
+// picking which result to play is the caller's job (see search.go).
+// Each result's URL goes to /api/track for the download.
+func (c *FallenClient) Search(ctx context.Context, query string) ([]FallenTrack, error) {
+	if !c.Configured() {
+		return nil, &FallenError{Op: "search", msg: "não configurada (FALLEN_API_KEY vazia)"}
+	}
+	params := url.Values{
+		"query":    {query},
+		"platform": {"youtube"},
+		"limit":    {"10"},
+		"type":     {"track"},
+	}
+	var resp fallenResultsJSON
+	if err := c.getJSONParams(ctx, "search", "/api/search", params, &resp); err != nil {
+		return nil, err
+	}
+	return fallenTracksFromResults(resp.Results), nil
+}
+
+func fallenTracksFromResults(results []fallenTrackJSON) []FallenTrack {
+	tracks := make([]FallenTrack, 0, len(results))
+	for _, r := range results {
 		title := strings.TrimSpace(r.Title)
 		trackURL := strings.TrimSpace(r.URL)
 		if title == "" || trackURL == "" {
 			continue
 		}
 		artist := strings.TrimSpace(r.Artist)
+		if artist == "" {
+			artist = strings.TrimSpace(r.Channel)
+		}
 		if artist == "" {
 			artist = strings.TrimSpace(r.Uploader)
 		}
@@ -181,10 +217,7 @@ func (c *FallenClient) ResolveURL(ctx context.Context, rawURL string) ([]FallenT
 			Duration:  parseFallenDuration(r.Duration),
 		})
 	}
-	if len(tracks) == 0 {
-		return nil, &FallenError{Op: "get_url", msg: "nenhuma faixa retornada para o link"}
-	}
-	return tracks, nil
+	return tracks
 }
 
 // DownloadTrack resolves the CDN URL for trackURL via /api/track and
@@ -220,6 +253,10 @@ func (c *FallenClient) getJSON(ctx context.Context, op, endpoint, rawURL string,
 			query.Add(key, value)
 		}
 	}
+	return c.getJSONParams(ctx, op, endpoint, query, out)
+}
+
+func (c *FallenClient) getJSONParams(ctx context.Context, op, endpoint string, query url.Values, out any) error {
 	apiURL := c.baseURL + endpoint + "?" + query.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {

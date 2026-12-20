@@ -2,13 +2,14 @@
 // interface: resolve a query/URL, download the track completely to disk
 // and validate/cache the result.
 //
-// Provider order (product decision): FallenAPI is primary — it resolves
-// Spotify/Apple Music/SoundCloud/etc. links and downloads tracks
-// (including YouTube ones). TypeTube is the complement/reserve: it does
-// text search (FallenAPI has none) and takes over when FallenAPI fails
-// recoverably (quota/429, 5xx, timeout, network) or is not
-// configured. Its cdnurl usually points at a Telegram channel message,
-// fetched through the assistant account (TelegramMediaDownloader).
+// Provider order (product decision): FallenAPI is primary — it
+// searches YouTube by text, resolves Spotify/Apple Music/SoundCloud/
+// etc. links and downloads tracks (including YouTube ones). TypeTube
+// is the complement/reserve: it takes over when FallenAPI fails
+// recoverably (quota/429, 5xx, timeout, network, no confident search
+// match) or is not configured. Its cdnurl usually points at a Telegram
+// channel message, fetched through the assistant account
+// (TelegramMediaDownloader).
 package music
 
 import (
@@ -105,11 +106,13 @@ func (s *Service) Quota() (map[string]any, error) {
 }
 
 // Resolve turns user input into one or more queue entries (a playlist URL
-// expands to many). Links from FallenAPI platforms (Spotify, Apple
-// Music, SoundCloud, ...) resolve through FallenAPI first, falling back
-// to TypeTube on recoverable failures. Text searches and YouTube links
-// resolve through TypeTube (FallenAPI has no text search); their
-// download still tries FallenAPI first in Prepare.
+// expands to many). With FallenAPI configured it is primary for both
+// platform links (Spotify, Apple Music, SoundCloud, ...) and text
+// searches (YouTube search, best-scored result — see search.go),
+// falling back to TypeTube on recoverable failures. YouTube links
+// resolve through TypeTube; their download still tries FallenAPI first
+// in Prepare. Non-recoverable Fallen failures (key refused, bad input)
+// do not spend the reserve, same as platform links always behaved.
 func (s *Service) Resolve(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
 	input = strings.TrimSpace(input)
 	if input == "" {
@@ -125,7 +128,52 @@ func (s *Service) Resolve(ctx context.Context, input, requestedByName string, re
 		}
 		s.logger.Warn("FallenAPI falhou ao resolver link; usando TypeTube (reserva)", "error", err)
 	}
+	if s.fallen.Configured() && !isURL(input) {
+		entries, err := s.resolveFallenSearch(ctx, input, requestedByName, requestedByID)
+		if err == nil {
+			return entries, nil
+		}
+		if !IsRecoverableFallenError(err) {
+			return nil, err
+		}
+		s.logger.Warn("FallenAPI falhou na busca; usando TypeTube (reserva)", "query", input, "error", err)
+	}
 	return s.resolveTypeTubeEntries(ctx, input, requestedByName, requestedByID)
+}
+
+// resolveFallenSearch searches YouTube by text via FallenAPI and queues
+// the best-scored result. No result sharing any query word is a
+// recoverable failure, so the reserve searches instead of the bot
+// playing an unrelated song. The entry carries the result's YouTube
+// URL as SourceURL: Prepare downloads via FallenAPI /api/track first,
+// and the TypeTube reserve resolves that same URL if Fallen fails.
+func (s *Service) resolveFallenSearch(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {
+	tracks, err := s.fallen.Search(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	idx, score, ok := pickSearchResult(input, tracks)
+	if !ok {
+		return nil, &FallenError{Op: "search", Recoverable: true, msg: "nenhum resultado compatível com a busca"}
+	}
+	tr := tracks[idx]
+	s.logger.Info("busca FallenAPI escolheu faixa",
+		"query", input, "title", tr.Title, "channel", tr.Artist,
+		"position", idx+1, "results", len(tracks), "score", score, "id", tr.ID)
+	return []*player.QueueEntry{{
+		Input:            input,
+		Title:            tr.Title,
+		RequestedByName:  requestedByName,
+		RequestedByID:    requestedByID,
+		DurationEstimate: tr.Duration,
+		MimeType:         "audio/mpeg",
+		CacheKey:         fallenCacheKey(tr),
+		WebpageURL:       tr.URL,
+		ThumbnailURL:     tr.Thumbnail,
+		Artist:           tr.Artist,
+		Source:           SourceFallen,
+		SourceURL:        tr.URL,
+	}}, nil
 }
 
 // resolveFallenEntries expands a platform link via FallenAPI
@@ -177,8 +225,9 @@ func fallenCacheKey(tr FallenTrack) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// resolveTypeTubeEntries is the reserve/search path: text searches
-// default to YouTube Music; URLs are auto-detected by TypeTube, with
+// resolveTypeTubeEntries is the reserve path: text searches (only when
+// FallenAPI is off or its search failed) default to YouTube Music;
+// URLs are auto-detected by TypeTube, with
 // youtube.com/youtu.be/shorts links normalized to music.youtube.com
 // (the plain-YouTube pipeline rejects many music IDs upstream).
 func (s *Service) resolveTypeTubeEntries(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error) {

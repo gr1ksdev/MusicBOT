@@ -26,13 +26,17 @@ type fakeFallen struct {
 	server       *httptest.Server
 	getURLStatus int
 	trackStatus  int
+	searchStatus int
 	results      []map[string]any
+	searchRes    []map[string]any
 	cdnURL       string // empty = serve /cdn.mp3 from this server
 	seenAPIKey   string
 	cdnAPIKey    string
 	trackVideo   string
+	searchQuery  url.Values
 	getURLCalls  int
 	trackCalls   int
+	searchCalls  int
 }
 
 func newFakeFallen(t *testing.T) *fakeFallen {
@@ -48,6 +52,17 @@ func newFakeFallen(t *testing.T) *fakeFallen {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"results": f.results})
+	})
+	mux.HandleFunc("/api/search", func(w http.ResponseWriter, r *http.Request) {
+		f.searchCalls++
+		f.seenAPIKey = r.Header.Get("X-API-Key")
+		f.searchQuery = r.URL.Query()
+		if f.searchStatus != 0 {
+			w.WriteHeader(f.searchStatus)
+			fmt.Fprintf(w, `{"error":"falhou com a chave %s"}`, testFallenKey)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": f.searchRes})
 	})
 	mux.HandleFunc("/api/track", func(w http.ResponseWriter, r *http.Request) {
 		f.trackCalls++

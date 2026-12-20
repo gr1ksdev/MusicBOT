@@ -56,6 +56,9 @@ type Service struct {
 	ffmpegPath string
 	httpClient *http.Client
 
+	// richSender overrides the sendRichMessage call in tests.
+	richSender func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error
+
 	mu       sync.Mutex
 	panels   map[int64]*panelState
 	pending  map[int64][]pendingMsgs
@@ -99,6 +102,7 @@ func (s *Service) Register(dispatcher *ext.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCommand("resume", s.handleResume))
 	dispatcher.AddHandler(handlers.NewCommand("stop", s.handleStop))
 	dispatcher.AddHandler(handlers.NewCommand("seek", s.handleSeek))
+	dispatcher.AddHandler(handlers.NewCommand("richplayer", s.handleRichPlayer))
 	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("controls "), s.handleCallback))
 }
 
@@ -299,7 +303,8 @@ func (s *Service) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 	return s.reply(ctx, "🎵 Music Bot\n\n"+
 		"Use /play <nome ou URL> num supergrupo com voice chat ativo.\n"+
 		"Depois use os botões do painel para pausar, pular, voltar/avançar e ver a fila.\n\n"+
-		"Comandos: /play /queue /now /skip /pause /resume /stop /seek <segundos>")
+		"Comandos: /play /queue /now /skip /pause /resume /stop /seek <segundos>\n"+
+		"Teste: /richplayer manda o player em Rich Message (snapshot).")
 }
 
 func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {

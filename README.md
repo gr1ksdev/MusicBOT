@@ -45,6 +45,7 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | `/pause` / `/resume` | Membros | Pausa/continua (retoma fila parada) |
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
+| `/richplayer` | Membros | Teste: manda um snapshot do player em Rich Message (`sendRichMessage`) — capa, título, progresso, fila recolhível e os mesmos botões de controle; não substitui o painel nem atualiza sozinho |
 
 Os botões do painel (só ícones, callbacks `controls …`) fazem o mesmo — pausar/retomar (`II`/`▷`), ±30s, pular (`‣‣I`), fila, loop (`⥁`), parar (`▢`) — e qualquer membro do grupo pode usá-los; controles são verdes tocando (vermelho no play/pause quando pausado, e o parar é sempre vermelho). Na fila, cada música tem botões de tocar agora e excluir. O parar apaga o painel sem enviar outro player. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 

@@ -271,6 +271,42 @@ func NewManager(opts Options) *Manager {
 // Shutdown cancels all workers.
 func (m *Manager) Shutdown() { m.cancel() }
 
+// ProtectedCachePaths lists cache files/keys that must never be
+// evicted by the music cache cleanup: each chat's playing track, the
+// track being prepared, the next queued track and the prefetching
+// one. Bare cache keys protect every provider variant of the track.
+func (m *Manager) ProtectedCachePaths() []string {
+	m.mu.Lock()
+	chats := make([]*ChatPlayer, 0, len(m.chats))
+	for _, p := range m.chats {
+		chats = append(chats, p)
+	}
+	m.mu.Unlock()
+	var out []string
+	for _, p := range chats {
+		p.mu.Lock()
+		if p.current != nil {
+			if p.current.FilePath != "" {
+				out = append(out, p.current.FilePath)
+			}
+			if p.current.CacheKey != "" {
+				out = append(out, p.current.CacheKey)
+			}
+		}
+		if p.currentEntry != nil && p.currentEntry.CacheKey != "" {
+			out = append(out, p.currentEntry.CacheKey)
+		}
+		if len(p.queue) > 0 && p.queue[0].CacheKey != "" {
+			out = append(out, p.queue[0].CacheKey)
+		}
+		if p.pfEntry != nil && p.pfEntry.CacheKey != "" {
+			out = append(out, p.pfEntry.CacheKey)
+		}
+		p.mu.Unlock()
+	}
+	return out
+}
+
 func (m *Manager) getOrCreate(ref ChatRef) *ChatPlayer {
 	m.mu.Lock()
 	defer m.mu.Unlock()

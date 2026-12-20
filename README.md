@@ -46,6 +46,7 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
 | `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 5 controles); o painel clássico é só fallback se a criação do rich falhar |
+| `/clean` | Dono (`OWNER_ID`) | Limpa o cache de áudios baixados, preservando tocando/próxima; responde arquivos/MB liberados. Para qualquer outra pessoa (ou sem `OWNER_ID`) é silêncio total |
 
 Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; sem botão duplicado — o estado aberto/fechado fica no servidor para persistir entre as edições de progresso (`/queue` força abrir; tocar no resumo expande na hora, como espiada)), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 
@@ -103,6 +104,8 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 | `TELEGRAM_ASSISTANT_PHONE` | — (pergunta no terminal) | Número da conta assistente (`+55...`) |
 | `ASSISTANT_SESSION_FILE` | `data/session.json` | Sessão MTProto do assistente |
 | `MUSIC_CACHE_DIR` | `data/cache` | Cache de arquivos baixados |
+| `CACHE_MAX_MB` | `500` | Teto do cache de áudios (MB); passando do teto, apaga as menos tocadas recentemente até ~metade. `0` desliga a limpeza |
+| `OWNER_ID` | — | ID do dono; libera o `/clean` (limpar cache). Vazio = comando desligado/silencioso |
 | `OPUS_BITRATE` | `192k` | Bitrate da conversão p/ Opus (quando não é stream-copy) |
 | `DOWNLOAD_WORKERS` | `6` | Workers de download paralelo da TypeTube (chunks de 1 MiB) |
 

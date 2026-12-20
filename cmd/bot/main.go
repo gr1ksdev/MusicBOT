@@ -187,7 +187,8 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	defer ttClient.Close()
 
 	musicSvc := music.NewService(ttClient, cfg.CacheDir, cfg.FFprobePath, cfg.DownloadWorkers, logger).
-		WithFallen(music.NewFallenClient(cfg.FallenAPIURL, cfg.FallenAPIKey, time.Duration(cfg.FallenTimeoutMs)*time.Millisecond))
+		WithFallen(music.NewFallenClient(cfg.FallenAPIURL, cfg.FallenAPIKey, time.Duration(cfg.FallenTimeoutMs)*time.Millisecond)).
+		WithCacheLimit(cfg.CacheMaxMB)
 	producer := stream.NewFFmpegProducer(cfg.FFmpegPath, cfg.FFprobePath, cfg.OpusBitrate)
 	silence := stream.SilenceFrame(context.Background(), cfg.FFmpegPath)
 
@@ -253,7 +254,11 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		},
 	})
 	defer players.Shutdown()
-	botSvc = botpkg.New(botClient, players, logger, cfg.CacheDir, cfg.FFmpegPath)
+	// Cache eviction must never delete the playing/next track.
+	musicSvc.WithProtectedPaths(players.ProtectedCachePaths)
+	musicSvc.CleanupCacheAsync() // startup pass, off the play path
+	botSvc = botpkg.New(botClient, players, logger, cfg.CacheDir, cfg.FFmpegPath).
+		WithOwnerClean(cfg.OwnerID, musicSvc.CleanCache)
 
 	dispatcher := ext.NewDispatcher(&ext.DispatcherOpts{
 		Error: func(b *gotgbot.Bot, ctx *ext.Context, err error) ext.DispatcherAction {

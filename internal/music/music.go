@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	typetube "github.com/playeon/TypeTube-Go"
@@ -48,6 +49,13 @@ type Service struct {
 	workers     int
 	chunkSize   int64
 	logger      *slog.Logger
+
+	// Cache size governance (see cache.go).
+	cacheMaxBytes  int64
+	protectedPaths func() []string
+	cleanupMu      sync.Mutex
+	activeMu       sync.Mutex
+	activePaths    map[string]int
 
 	// Test hooks for the reserve provider (nil = real TypeTube calls).
 	resolveReserve  func(ctx context.Context, input, requestedByName string, requestedByID int64) ([]*player.QueueEntry, error)
@@ -407,6 +415,15 @@ func playlistEntries(data map[string]any, input, requestedByName string, request
 // they never collide with a TypeTube Opus file of the same track, and
 // legacy TypeTube cache names are preserved.
 func (s *Service) Prepare(ctx context.Context, entry *player.QueueEntry) (*player.PreparedTrack, error) {
+	prepared, err := s.prepare(ctx, entry)
+	if err == nil {
+		// Eviction runs in the background, off the play path.
+		s.CleanupCacheAsync()
+	}
+	return prepared, err
+}
+
+func (s *Service) prepare(ctx context.Context, entry *player.QueueEntry) (*player.PreparedTrack, error) {
 	if err := os.MkdirAll(s.cacheDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -417,6 +434,13 @@ func (s *Service) Prepare(ctx context.Context, entry *player.QueueEntry) (*playe
 	}
 
 	fallenPath := filepath.Join(s.cacheDir, src.CacheKey+"-fallen.mp3")
+	// Protect this track's cache files from eviction while preparing.
+	defer s.markActive(fallenPath,
+		filepath.Join(s.cacheDir, src.CacheKey+".webm"),
+		filepath.Join(s.cacheDir, src.CacheKey+".m4a"),
+		filepath.Join(s.cacheDir, src.CacheKey+".mp3"),
+		filepath.Join(s.cacheDir, src.CacheKey+".ogg"),
+		filepath.Join(s.cacheDir, src.CacheKey+".audio"))()
 	trackURL := fallenTrackURL(src)
 	fallenEnabled := s.fallen.Configured() && trackURL != ""
 
@@ -516,10 +540,12 @@ func (s *Service) cachedPrepared(ctx context.Context, src *player.QueueEntry, pa
 	}
 	probe, perr := stream.ProbeFile(ctx, s.ffprobePath, path)
 	if perr == nil && probe.Duration > 0 {
+		s.touchCacheFile(path)
 		s.logger.Info("track cache hit", "title", src.Title, "provider", source, "file", path)
 		return preparedFrom(src, path, probe.Duration, source, mime), true
 	}
 	if src.DurationEstimate > 0 {
+		s.touchCacheFile(path)
 		s.logger.Info("track cache hit (duração estimada; probe sem duração)",
 			"title", src.Title, "provider", source, "file", path, "probe_error", perr)
 		return preparedFrom(src, path, src.DurationEstimate, source, mime), true
@@ -534,6 +560,7 @@ func (s *Service) cachedPrepared(ctx context.Context, src *player.QueueEntry, pa
 // is reported as recoverable so the reserve provider gets its chance.
 func (s *Service) downloadAndCache(ctx context.Context, src *player.QueueEntry, finalPath, source, mime string, download func(partPath string) error) (*player.PreparedTrack, error) {
 	partPath := finalPath + ".part"
+	defer s.markActive(finalPath, partPath)()
 	_ = os.Remove(partPath)
 	if err := download(partPath); err != nil {
 		_ = os.Remove(partPath)

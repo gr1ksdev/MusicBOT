@@ -54,7 +54,12 @@ type Service struct {
 
 	thumbDir   string
 	ffmpegPath string
-	httpClient *http.Client
+
+	// ownerID gates /clean (0 = unset, command silent for everyone);
+	// cacheCleaner wipes the audio cache preserving in-use files.
+	ownerID      int64
+	cacheCleaner func() (deleted int, freedBytes int64, preserved int)
+	httpClient   *http.Client
 
 	// richSender/richEditor/richDeleter override the rich message
 	// calls in tests.
@@ -126,6 +131,7 @@ func (s *Service) Register(dispatcher *ext.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCommand("stop", s.handleStop))
 	dispatcher.AddHandler(handlers.NewCommand("seek", s.handleSeek))
 	dispatcher.AddHandler(handlers.NewCommand("richplayer", s.handleRichPlayer))
+	dispatcher.AddHandler(handlers.NewCommand("clean", s.handleClean))
 	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("controls "), s.handleCallback))
 }
 
@@ -1369,4 +1375,36 @@ func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) go
 		{Text: "‣‣I", CallbackData: cb("skip"), Style: btnBlue},
 		{Text: "▢", CallbackData: cb("stop"), Style: btnRed},
 	}}}
+}
+
+// WithOwnerClean wires the owner-only /clean command: ownerID from
+// OWNER_ID and the cache wipe function. Without it (or for anyone
+// else) /clean is completely silent, same pattern as the owner's
+// /swap in UnoKamikaze.
+func (s *Service) WithOwnerClean(ownerID int64, cleaner func() (int, int64, int)) *Service {
+	s.ownerID = ownerID
+	s.cacheCleaner = cleaner
+	return s
+}
+
+func (s *Service) handleClean(b *gotgbot.Bot, ctx *ext.Context) error {
+	_, userID := requesterName(ctx)
+	text, ok := s.cleanCommand(userID)
+	if !ok {
+		return nil // silêncio total pra não-dono / sem OWNER_ID
+	}
+	return s.reply(ctx, text)
+}
+
+// cleanCommand is the testable core of /clean.
+func (s *Service) cleanCommand(userID int64) (string, bool) {
+	if s.ownerID == 0 || userID != s.ownerID || s.cacheCleaner == nil {
+		return "", false
+	}
+	deleted, freed, preserved := s.cacheCleaner()
+	text := fmt.Sprintf("🧹 Cache limpo: %d arquivo(s), %d MB liberados.", deleted, freed/(1024*1024))
+	if preserved > 0 {
+		text += fmt.Sprintf(" (%d em uso preservado(s) — tocando/próxima.)", preserved)
+	}
+	return text, true
 }

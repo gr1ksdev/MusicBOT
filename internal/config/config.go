@@ -39,10 +39,17 @@ type Config struct {
 	AssistantSession string
 	AssistantPhone   string // optional; prompted at first login when empty
 	CacheDir         string
-	FFmpegPath       string
-	FFprobePath      string
-	OpusBitrate      string
-	DownloadWorkers  int
+	// CacheMaxMB caps the downloaded-audio cache; when it grows past
+	// the cap the least recently used files are evicted down to about
+	// half. 0 (or negative) disables eviction.
+	CacheMaxMB int
+	// OwnerID gates owner-only admin commands (/clean). 0 = unset:
+	// those commands stay completely silent for everyone.
+	OwnerID         int64
+	FFmpegPath      string
+	FFprobePath     string
+	OpusBitrate     string
+	DownloadWorkers int
 }
 
 func Load() (*Config, error) {
@@ -79,6 +86,22 @@ func Load() (*Config, error) {
 	}
 	if parsed, perr := url.Parse(cfg.FallenAPIURL); perr != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
 		return nil, fmt.Errorf("FALLEN_API_URL deve ser uma URL http(s) válida, recebido %q", cfg.FallenAPIURL)
+	}
+	cfg.CacheMaxMB, err = envInt("CACHE_MAX_MB", 500)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.CacheMaxMB < 0 {
+		cfg.CacheMaxMB = 0
+	}
+	if raw := strings.TrimSpace(os.Getenv("OWNER_ID")); raw != "" {
+		cfg.OwnerID, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("OWNER_ID inválido: %w", err)
+		}
+		if cfg.OwnerID < 0 {
+			cfg.OwnerID = 0
+		}
 	}
 	cfg.DownloadWorkers, err = envInt("DOWNLOAD_WORKERS", 6)
 	if err != nil {

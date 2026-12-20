@@ -173,3 +173,57 @@ func TestLoadVoiceEngine(t *testing.T) {
 		t.Error("ntgcalls + rtmp must error")
 	}
 }
+
+func TestLoadCacheMaxMB(t *testing.T) {
+	t.Setenv("CACHE_MAX_MB", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheMaxMB != 500 {
+		t.Errorf("CacheMaxMB = %d, want 500 default", cfg.CacheMaxMB)
+	}
+	t.Setenv("CACHE_MAX_MB", "2048")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheMaxMB != 2048 {
+		t.Errorf("CacheMaxMB = %d, want 2048 override", cfg.CacheMaxMB)
+	}
+	t.Setenv("CACHE_MAX_MB", "-1")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CacheMaxMB != 0 {
+		t.Errorf("CacheMaxMB = %d, want 0 (limpeza desligada)", cfg.CacheMaxMB)
+	}
+	t.Setenv("CACHE_MAX_MB", "bogus")
+	if _, err := Load(); err == nil {
+		t.Error("bogus CACHE_MAX_MB must error")
+	}
+}
+
+func TestLoadOwnerID(t *testing.T) {
+	t.Setenv("OWNER_ID", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OwnerID != 0 {
+		t.Errorf("OwnerID = %d, want 0 unset", cfg.OwnerID)
+	}
+	t.Setenv("OWNER_ID", "7595607953")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OwnerID != 7595607953 {
+		t.Errorf("OwnerID = %d", cfg.OwnerID)
+	}
+	t.Setenv("OWNER_ID", "bogus")
+	if _, err := Load(); err == nil {
+		t.Error("bogus OWNER_ID must error")
+	}
+}

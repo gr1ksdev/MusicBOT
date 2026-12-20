@@ -391,6 +391,7 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 
 	paused := ctl.Paused()
 	pos := time.Duration(0)
+	ctl.ReportPosition(pos)
 
 	type pcmSource struct {
 		r      io.ReadCloser
@@ -489,6 +490,7 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 				return player.PlayError, err
 			}
 			pos = target
+			ctl.ReportPosition(pos) // seek reflects immediately
 
 		case <-controlTicker.C:
 			if ctl.TakeStop() {
@@ -536,6 +538,12 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 				lastSend = now
 				framesSent++
 				pos += ntgFrameDur
+				// ~4 reports/s keeps the progress bar honest
+				// without locking the player per frame. Paused
+				// never reaches here, so the position freezes.
+				if framesSent%25 == 0 {
+					ctl.ReportPosition(pos)
+				}
 			}
 			if err != nil {
 				if ctx.Err() != nil {

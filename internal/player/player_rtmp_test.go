@@ -15,6 +15,7 @@ import (
 type fakeRTMPPublisher struct {
 	voice   *fakeVoice
 	enabled bool
+	playFor time.Duration // unpaused time per track; default 30ms
 
 	mu    sync.Mutex
 	calls []string
@@ -39,7 +40,12 @@ func (f *fakeRTMPPublisher) Publish(ctx context.Context, _ ChatRef, prepared *Pr
 	f.calls = append(f.calls, prepared.Title)
 	f.mu.Unlock()
 
+	playFor := f.playFor
+	if playFor <= 0 {
+		playFor = 30 * time.Millisecond
+	}
 	elapsed := time.Duration(0)
+	ctl.ReportPosition(0)
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -55,7 +61,8 @@ func (f *fakeRTMPPublisher) Publish(ctx context.Context, _ ChatRef, prepared *Pr
 			}
 			if !ctl.Paused() {
 				elapsed += 2 * time.Millisecond
-				if elapsed >= 30*time.Millisecond {
+				ctl.ReportPosition(elapsed)
+				if elapsed >= playFor {
 					return PlayEnded, nil
 				}
 			}
@@ -157,4 +164,33 @@ func TestPlayerRTMPSkipViaController(t *testing.T) {
 		t.Fatal("Skip returned ok=false")
 	}
 	waitFor(t, "second track published after skip", func() bool { return len(pub.Calls()) >= 2 })
+}
+
+// Regression (rich player frozen at 0:00 on NTgCalls): positions
+// reported by a FilePublisher must land in Snapshot.Position, and
+// pause must freeze them.
+func TestFilePublisherPositionReachesSnapshot(t *testing.T) {
+	m, _, pub := newRTMPTestManager()
+	pub.playFor = 2 * time.Second
+	defer m.Shutdown()
+	ctx := context.Background()
+
+	if _, _, _, err := m.Enqueue(ctx, testRef, "songA", "@alice", 1); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "snapshot position advancing", func() bool {
+		snap, ok := m.Snapshot(testRef)
+		return ok && snap.Position >= 20*time.Millisecond
+	})
+	if _, ok := m.TogglePause(testRef); !ok {
+		t.Fatal("Pause returned ok=false")
+	}
+	// Let any in-flight report land, then the position must freeze.
+	time.Sleep(50 * time.Millisecond)
+	snap1, _ := m.Snapshot(testRef)
+	time.Sleep(120 * time.Millisecond)
+	snap2, _ := m.Snapshot(testRef)
+	if snap2.Position != snap1.Position {
+		t.Fatalf("position moved while paused: %v -> %v", snap1.Position, snap2.Position)
+	}
 }

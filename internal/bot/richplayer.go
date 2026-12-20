@@ -17,7 +17,8 @@ import (
 // /richplayer is a TEST command: it sends a Rich Message (Bot API
 // sendRichMessage) player in the layout approved from the mockup —
 // cover photo block, heading title, progress bar, requester,
-// collapsible queue and the usual colored controls as reply_markup.
+// the queue inline under it and the colored controls (no queue
+// button) as reply_markup.
 // It does not replace the regular panel, but the rich message is
 // realtime: it is registered per chat and edited in place
 // (editMessageText with rich_message) as the player state changes.
@@ -221,8 +222,11 @@ func (s *Service) richDrain(chatID int64, p *richPanel) {
 			s.richMu.Unlock()
 		default:
 			// Message deleted by the user or any other edit error:
-			// stop updating instead of spamming retries/logs.
-			s.logger.Debug("rich player edit failed, unregistering",
+			// stop updating instead of spamming retries. WARN once
+			// (unregistering below guarantees it is not repeated):
+			// a silently dead realtime player hid the frozen-bar
+			// bug, and final failures must stay visible.
+			s.logger.Warn("rich player edit failed, unregistering",
 				"chat_id", chatID, "error", err)
 			s.richMu.Lock()
 			if s.richPanels[chatID] == p {
@@ -368,10 +372,6 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 		}))
 	}
 
-	// Divider above the progress bar separates the track header
-	// from the playback area (Gabriel's v3 layout).
-	blocks = append(blocks, gotgbot.InputRichBlockDivider{})
-
 	if snap.Current != nil && snap.Current.Duration > 0 {
 		pos := snap.Position
 		if pos < 0 {
@@ -404,68 +404,67 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 	}
 
 	if len(snap.Queue) > 0 {
-		blocks = append(blocks, gotgbot.InputRichBlockDivider{})
 		blocks = append(blocks, richQueueBlocks(snap)...)
 	}
 
 	svc := &Service{}
-	markup := svc.panelKeyboard(snap, snap.Generation, "player")
+	markup := svc.panelKeyboard(snap, snap.Generation, "rich")
 	return gotgbot.InputRichMessage{Blocks: blocks}, &markup
 }
 
-// richQueueBlocks renders the queue header as a compact two-cell
-// table ("A seguir" left, track count right — opposite ends, as in
-// the mockup) followed by the collapsible track list. Each track
-// is a list item with title/artist/duration and icon-only
-// play-now / delete buttons wired to the existing callbacks.
+// richQueueLimit caps how many queued tracks render inline in the
+// rich player (approved mockup: tracks straight under "Pedido por",
+// no "A seguir" header, no collapsible "Ver fila"). The rest is
+// summarized in one line pointing at /fila.
+const richQueueLimit = 5
+
+// richQueueBlocks renders the queue inline: each track is a list
+// item with bold title, artist · requester · duration, and
+// icon-only play-now / delete buttons wired to the existing
+// callbacks.
 func richQueueBlocks(snap player.Snapshot) []gotgbot.InputRichBlock {
 	cbID := func(action string, entryID int64) string {
 		return fmt.Sprintf("controls %s %d %d", action, snap.ChatID, entryID)
 	}
-	count := fmt.Sprintf("%d %s", len(snap.Queue), richFaixas(len(snap.Queue)))
-	if len(snap.Queue) > queueButtonLimit {
-		count += fmt.Sprintf(" (mostrando %d)", queueButtonLimit)
-	}
-	header := gotgbot.InputRichBlockTable{
-		IsCompact: true,
-		Cells: [][]gotgbot.RichBlockTableCell{{
-			{Text: gotgbot.RichTextBold{Text: richText("A seguir")}, Align: "left", Valign: "middle"},
-			{Text: richText(count), Align: "right", Valign: "middle"},
-		}},
-	}
-
-	items := make([]gotgbot.InputRichBlockListItem, 0, queueButtonLimit)
+	items := make([]gotgbot.InputRichBlockListItem, 0, richQueueLimit)
 	for i, e := range snap.Queue {
-		if i >= queueButtonLimit {
+		if i >= richQueueLimit {
 			break
-		}
-		line := truncateRunes(e.Title, 48)
-		if e.Artist != "" {
-			line += " — " + truncateRunes(e.Artist, 24)
-		}
-		if d := formatDuration(e.DurationEstimate); d != "" {
-			line += " · " + d
 		}
 		// No link: linked queue titles rendered as giant blue
 		// multi-line blocks in both clients (v1 screenshots).
+		trackBlocks := []gotgbot.InputRichBlock{
+			richPara(gotgbot.RichTextBold{Text: richText(truncateRunes(e.Title, 48))}),
+		}
+		var sub []string
+		if e.Artist != "" {
+			sub = append(sub, truncateRunes(e.Artist, 24))
+		}
+		if e.RequestedByName != "" {
+			sub = append(sub, "pedido por "+e.RequestedByName)
+		}
+		if d := formatDuration(e.DurationEstimate); d != "" {
+			sub = append(sub, d)
+		}
+		if len(sub) > 0 {
+			trackBlocks = append(trackBlocks, richPara(richText(strings.Join(sub, " · "))))
+		}
+		trackBlocks = append(trackBlocks, gotgbot.InputRichBlockButtons{Buttons: []gotgbot.RichMessageButton{
+			{Text: richText("▷"), Style: btnGreen, CallbackData: cbID("playnow", e.ID)},
+			{Text: richText("🗑"), Style: btnRed, CallbackData: cbID("del", e.ID)},
+		}})
 		items = append(items, gotgbot.InputRichBlockListItem{
-			Value: int64(i + 1),
-			Type:  "1",
-			Blocks: []gotgbot.InputRichBlock{
-				gotgbot.InputRichBlockParagraph{Text: richText(line)},
-				gotgbot.InputRichBlockButtons{Buttons: []gotgbot.RichMessageButton{
-					{Text: richText("▷"), Style: btnGreen, CallbackData: cbID("playnow", e.ID)},
-					{Text: richText("🗑"), Style: btnRed, CallbackData: cbID("del", e.ID)},
-				}},
-			},
+			Value:  int64(i + 1),
+			Type:   "1",
+			Blocks: trackBlocks,
 		})
 	}
-	details := gotgbot.InputRichBlockDetails{
-		Summary: gotgbot.RichTextBold{Text: richText("Ver fila")},
-		Blocks:  []gotgbot.InputRichBlock{gotgbot.InputRichBlockList{Items: items}},
-		IsOpen:  true,
+	blocks := []gotgbot.InputRichBlock{gotgbot.InputRichBlockList{Items: items}}
+	if rest := len(snap.Queue) - richQueueLimit; rest > 0 {
+		blocks = append(blocks, richPara(richText(
+			fmt.Sprintf("+%d %s na fila — /fila", rest, richFaixas(rest)))))
 	}
-	return []gotgbot.InputRichBlock{header, details}
+	return blocks
 }
 
 // richProgressBar is the character progress bar (Rich Messages have

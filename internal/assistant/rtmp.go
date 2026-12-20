@@ -202,6 +202,7 @@ func (s *GotdSession) Publish(ctx context.Context, ref player.ChatRef, prepared 
 
 	paused := ctl.Paused()
 	pos := time.Duration(0)
+	ctl.ReportPosition(pos)
 	if paused {
 		if err := start(buildRTMPHoldArgs(pubURL), true); err != nil {
 			return player.PlayError, err
@@ -258,6 +259,7 @@ func (s *GotdSession) Publish(ctx context.Context, ref player.ChatRef, prepared 
 			}
 			stop()
 			pos = target
+			ctl.ReportPosition(pos) // seek reflects immediately
 			var err error
 			if paused {
 				err = start(buildRTMPHoldArgs(pubURL), true)
@@ -296,6 +298,7 @@ func (s *GotdSession) Publish(ctx context.Context, ref player.ChatRef, prepared 
 				if duration > 0 && pos > duration {
 					pos = duration
 				}
+				ctl.ReportPosition(pos)
 			}
 		}
 	}

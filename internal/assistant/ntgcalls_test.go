@@ -130,11 +130,12 @@ func (f *fakeNTGEngine) Version() string { return "fake" }
 func (f *fakeNTGEngine) Close()          {}
 
 type fakeCtl struct {
-	mu     sync.Mutex
-	paused bool
-	skip   bool
-	stop   bool
-	seeks  chan time.Duration
+	mu        sync.Mutex
+	paused    bool
+	skip      bool
+	stop      bool
+	seeks     chan time.Duration
+	positions []time.Duration
 }
 
 func newFakeCtl() *fakeCtl { return &fakeCtl{seeks: make(chan time.Duration, 4)} }
@@ -163,6 +164,16 @@ func (c *fakeCtl) TakeStop() bool {
 	return v
 }
 func (c *fakeCtl) Seeks() <-chan time.Duration { return c.seeks }
+func (c *fakeCtl) ReportPosition(pos time.Duration) {
+	c.mu.Lock()
+	c.positions = append(c.positions, pos)
+	c.mu.Unlock()
+}
+func (c *fakeCtl) reported() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Duration(nil), c.positions...)
+}
 
 // Publish with a fake engine and a script standing in for ffmpeg that
 // emits a fixed amount of PCM: frames must be whole 10ms chunks with
@@ -296,5 +307,79 @@ func TestNTGBitrateFromEnv(t *testing.T) {
 		if got := ntgBitrateFromEnv(slog.Default()); got != ntgAudioBitrate {
 			t.Fatalf("bad %q -> %d, want default %d", bad, got, ntgAudioBitrate)
 		}
+	}
+}
+
+// Regression (rich player frozen at 0:00): Publish must report the
+// playback position back through the controller — advancing while
+// playing, frozen while paused, jumping immediately on seek.
+func TestNTGPublishReportsPosition(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake-ffmpeg.sh")
+	body := "#!/bin/sh\nwhile :; do head -c 1920 /dev/zero; done\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := &GotdSession{ffmpegPath: script, ffprobePath: "ffprobe"}
+	s := newNTGSession(base, &fakeNTGEngine{}, slog.Default())
+	ref := player.ChatRef{ID: -1001}
+	s.joined = &ref
+	ctl := newFakeCtl()
+
+	done := make(chan player.PlayOutcome, 1)
+	go func() {
+		oc, _ := s.Publish(context.Background(), ref,
+			&player.PreparedTrack{Title: "t", FilePath: "x.mp3", Duration: time.Hour}, ctl)
+		done <- oc
+	}()
+
+	// Advancing: reports arrive and the last one grows past 0.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		pos := ctl.reported()
+		if len(pos) >= 2 && pos[len(pos)-1] > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("position never advanced, reports=%v", pos)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Pause freezes: no new advancing reports while paused.
+	ctl.setPaused(true)
+	time.Sleep(150 * time.Millisecond) // let the pause take effect
+	frozen := ctl.reported()
+	time.Sleep(300 * time.Millisecond)
+	after := ctl.reported()
+	if len(after) != len(frozen) {
+		t.Fatalf("position kept reporting while paused: %v -> %v", frozen, after)
+	}
+	ctl.setPaused(false)
+
+	// Seek reflects immediately in a report near the target.
+	ctl.seeks <- 30 * time.Second
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		pos := ctl.reported()
+		if len(pos) > 0 && pos[len(pos)-1] >= 29*time.Second {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("seek not reflected in position reports: %v", pos)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	ctl.mu.Lock()
+	ctl.skip = true
+	ctl.mu.Unlock()
+	select {
+	case oc := <-done:
+		if oc != player.PlaySkipped {
+			t.Fatalf("outcome=%v, want PlaySkipped", oc)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Publish did not return after skip")
 	}
 }

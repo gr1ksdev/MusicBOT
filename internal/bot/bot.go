@@ -1136,6 +1136,11 @@ func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) go
 		{Text: loopLabel, CallbackData: cb("replay"), Style: btnGreen},
 		{Text: "▢", CallbackData: cb("stop"), Style: btnRed},
 	}
+	if view == "rich" {
+		// Rich player (approved mockup): the queue lives inline in
+		// the message, so no 📃 queue button — loop + stop only.
+		secondRow = secondRow[1:]
+	}
 
 	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
 		{

@@ -51,9 +51,14 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 		t.Fatalf("first block = %v, want photo cover first", types)
 	}
 	joined := strings.Join(types, ",")
-	for _, want := range []string{"heading", "divider", "table", "details"} {
+	for _, want := range []string{"heading", "list"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("blocks %v missing %s", types, want)
+		}
+	}
+	for _, bad := range []string{"divider", "table", "details"} {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("blocks %v still contain %s (v4 mockup has none)", types, bad)
 		}
 	}
 	if markup == nil || len(markup.InlineKeyboard) != 2 {
@@ -64,9 +69,21 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 	if toggle.CallbackData != "controls pause -100123" || toggle.Style != btnGreen {
 		t.Fatalf("toggle = %+v", toggle)
 	}
-	stop := markup.InlineKeyboard[1][2]
+	// Second row is loop + stop: no 📃 queue button in the rich
+	// player (the queue is inline in the message).
+	if len(markup.InlineKeyboard[1]) != 2 {
+		t.Fatalf("second row = %+v, want loop+stop only", markup.InlineKeyboard[1])
+	}
+	stop := markup.InlineKeyboard[1][1]
 	if stop.CallbackData != "controls stop -100123" || stop.Style != btnRed {
 		t.Fatalf("stop = %+v", stop)
+	}
+	for _, row := range markup.InlineKeyboard {
+		for _, b := range row {
+			if strings.Contains(b.CallbackData, "queue") {
+				t.Fatalf("queue button still in rich controls: %+v", b)
+			}
+		}
 	}
 
 	raw, err := json.Marshal(msg)
@@ -75,7 +92,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"type":"photo"`, "Mágica", "Calcinha Preta", "1:42 / 4:30",
-		"Pedido por Gabriel", "A seguir", "2 faixas",
+		"Pedido por Gabriel", "Resenha dos Amigos 2.0", "Mulher Casada",
 		"controls playnow -100123 7", "controls del -100123 8", "●", "━",
 	} {
 		if !strings.Contains(string(raw), want) {
@@ -93,8 +110,8 @@ func TestRichPlayerMessageNoThumbNoQueue(t *testing.T) {
 	if richHasPhoto(msg) {
 		t.Fatalf("photo block without thumbnail: %v", blockTypes(msg))
 	}
-	if strings.Contains(strings.Join(blockTypes(msg), ","), "details") {
-		t.Fatalf("details block with empty queue: %v", blockTypes(msg))
+	if strings.Contains(strings.Join(blockTypes(msg), ","), "list") {
+		t.Fatalf("queue list block with empty queue: %v", blockTypes(msg))
 	}
 	if markup == nil {
 		t.Fatal("controls missing while playing")
@@ -159,8 +176,8 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 	if !strings.Contains(string(raw), "0:00 / 4:30") {
 		t.Fatalf("elapsed at zero missing:\n%s", raw)
 	}
-	if !strings.Contains(string(raw), `"1 faixa"`) {
-		t.Fatalf("singular queue summary missing:\n%s", raw)
+	if strings.Contains(string(raw), "A seguir") || strings.Contains(string(raw), "Ver fila") {
+		t.Fatalf("queue header/collapsible still present:\n%s", raw)
 	}
 	// Queue title truncated, and no links at all in the payload
 	// (v3 removed the source label/link).
@@ -206,32 +223,24 @@ func TestRichCoverURLUpgrade(t *testing.T) {
 	}
 }
 
-func TestRichPlayerV3Layout(t *testing.T) {
+func TestRichPlayerV4Layout(t *testing.T) {
 	msg, _ := richPlayerMessage(richSnap(), true)
-	types := blockTypes(msg)
-	// Divider above the progress bar, and another before the queue.
-	dividers := 0
-	for _, ty := range types {
-		if ty == "divider" {
-			dividers++
+	for _, ty := range blockTypes(msg) {
+		if ty == "divider" || ty == "table" || ty == "details" {
+			t.Fatalf("v4 blocks still contain %s: %v", ty, blockTypes(msg))
 		}
-	}
-	if dividers != 2 {
-		t.Fatalf("dividers = %d in %v, want 2 (above bar + before queue)", dividers, types)
 	}
 	raw, _ := json.Marshal(msg)
 	s := string(raw)
-	if strings.Contains(s, "Fonte") {
-		t.Fatalf("source label still present:\n%s", s)
+	for _, bad := range []string{"Fonte", "A seguir", "Ver fila", "📃"} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("payload still contains %q:\n%s", bad, s)
+		}
 	}
-	// Requester under the progress bar.
-	if strings.Index(s, "1:42 / 4:30") > strings.Index(s, "Pedido por Gabriel") {
-		t.Fatalf("requester not under progress bar:\n%s", s)
-	}
-	// Queue header table: "A seguir" left, count right.
-	if !strings.Contains(s, `"align":"left"`) || !strings.Contains(s, `"align":"right"`) ||
-		!strings.Contains(s, `"2 faixas"`) {
-		t.Fatalf("queue header table missing:\n%s", s)
+	// Requester under the progress bar, queue tracks right below it.
+	if strings.Index(s, "1:42 / 4:30") > strings.Index(s, "Pedido por Gabriel") ||
+		strings.Index(s, "Pedido por Gabriel") > strings.Index(s, "Resenha dos Amigos 2.0") {
+		t.Fatalf("order bar -> pedido -> fila broken:\n%s", s)
 	}
 	// Icon-only queue buttons, colors kept.
 	for _, want := range []string{`"▷"`, `"🗑"`, `"style":"success"`, `"style":"danger"`} {
@@ -243,6 +252,26 @@ func TestRichPlayerV3Layout(t *testing.T) {
 		if strings.Contains(s, bad) {
 			t.Fatalf("queue button still labeled %q:\n%s", bad, s)
 		}
+	}
+}
+
+func TestRichPlayerQueueOverflow(t *testing.T) {
+	snap := richSnap()
+	snap.Queue = nil
+	for i := 0; i < 8; i++ {
+		snap.Queue = append(snap.Queue, &player.QueueEntry{
+			ID: int64(10 + i), Title: "Faixa", Artist: "Artista",
+			RequestedByName: "Gabriel", DurationEstimate: time.Minute,
+		})
+	}
+	msg, _ := richPlayerMessage(snap, true)
+	raw, _ := json.Marshal(msg)
+	s := string(raw)
+	if !strings.Contains(s, "+3 faixas na fila — /fila") {
+		t.Fatalf("overflow line missing:\n%s", s)
+	}
+	if n := strings.Count(s, "controls playnow"); n != richQueueLimit {
+		t.Fatalf("inline queue items = %d, want %d", n, richQueueLimit)
 	}
 }
 

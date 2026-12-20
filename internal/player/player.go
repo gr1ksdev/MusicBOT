@@ -120,6 +120,14 @@ type TrackController interface {
 	TakeSkip() bool
 	TakeStop() bool
 	Seeks() <-chan time.Duration
+	// ReportPosition feeds the publisher's playback position back
+	// into the player so Snapshot.Position (progress bar / elapsed
+	// time in the panel and the rich player) advances on the
+	// FilePublisher path too. Without it the position stayed 0 for
+	// the whole track on NTgCalls/RTMP (only the RTP path updated
+	// it). Publishers report a few times per second and
+	// immediately on seek; while paused the position must freeze.
+	ReportPosition(pos time.Duration)
 }
 
 // FilePublisher is an optional VoiceSession capability used instead of
@@ -842,6 +850,15 @@ func (p *ChatPlayer) TakeStop() bool {
 }
 
 func (p *ChatPlayer) Seeks() <-chan time.Duration { return p.seeks }
+
+func (p *ChatPlayer) ReportPosition(pos time.Duration) {
+	if pos < 0 {
+		pos = 0
+	}
+	p.mu.Lock()
+	p.position = pos
+	p.mu.Unlock()
+}
 
 func (p *ChatPlayer) notify(snap Snapshot) {
 	if p.manager.onUpdate != nil {

@@ -58,7 +58,7 @@ O `.env.example` é o template — copie para `.env` e preencha. Valores no ambi
 | `/pause`, `/resume` | membros | Pausa/continua; `/resume` também religa o worker após falha de join |
 | `/stop` | membros | Para, limpa a fila e sai da call |
 | `/seek <segundos>` | membros | Salta ±segundos (negativo volta) |
-| `/richplayer` | membros | Teste: player em Rich Message (`sendRichMessage`, blocos tipados via gotgbot) com capa/título/progresso/fila em `details` e controles `controls …` no `reply_markup`, editado em tempo real (`editMessageText` + `rich_message`, coalescido, assinatura anti-edição-igual, progresso a cada ~5s, stop apaga); se a capa for recusada, repete sem foto; erro vira mensagem no chat + WARN. Não substitui o painel |
+| `/richplayer` | membros | Teste: player em Rich Message (`sendRichMessage`, blocos tipados via gotgbot) com capa/título/progresso (posição reportada pelo publisher NTgCalls/RTMP via `ReportPosition`)/fila inline (até 5, resto "+N faixas na fila — /fila", sem divisórias/cabeçalho) e controles sem botão 📃 `controls …` no `reply_markup`, editado em tempo real (`editMessageText` + `rich_message`, coalescido, assinatura anti-edição-igual, progresso a cada ~5s, stop apaga); se a capa for recusada, repete sem foto; erro vira mensagem no chat + WARN. Não substitui o painel |
 | `/start`, `/help` | todos | Ajuda |
 
 Botões do painel (só ícones, utilizáveis por qualquer membro; callbacks `controls <ação> <chatID> [id]`):

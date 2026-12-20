@@ -14,17 +14,15 @@ import (
 	"musicbot/internal/player"
 )
 
-// /richplayer is a TEST command: it sends a Rich Message (Bot API
-// sendRichMessage) player in the layout approved from the mockup —
-// cover photo block, heading title, progress bar, requester,
-// the queue inline under it and the colored controls (no queue
-// button) as reply_markup.
-// It does not replace the regular panel, but the rich message is
-// realtime: it is registered per chat and edited in place
-// (editMessageText with rich_message) as the player state changes.
-// The control and queue buttons reuse the existing
-// "controls <action> <chatID> [entryID]" callbacks, so they act on
-// the real player through handleCallback.
+// The rich player is the MAIN player: a Rich Message (Bot API
+// sendRichMessage) created automatically on first playback (or by
+// /richplayer, which re-sends/refreshes it), registered per chat and
+// edited in place (editMessageText with rich_message) in realtime —
+// cover photo block, heading title, progress bar, requester, the
+// retractable queue inline under it and the five colored controls
+// as reply_markup. The classic panel is only a fallback while no
+// rich panel could be created. Control and queue buttons reuse the
+// "controls <action> <chatID> [entryID]" callbacks.
 
 // richPanel tracks the live rich message of a chat.
 type richPanel struct {
@@ -34,7 +32,22 @@ type richPanel struct {
 	nextAllowed time.Time // flood-control deadline
 	pending     *richUpdate
 	editing     bool // a drain goroutine owns this panel
+	// queueOpen is the server-side open state of the queue details
+	// block. Native summary taps are client-only (the bot never
+	// learns of them) and every progress edit resends IsOpen, so
+	// this flag — flipped by the 📃 toggle button — is what makes
+	// the expanded/retracted state persist across edits.
+	queueOpen bool
+	// noCoverThumb is the cover URL Telegram rejected for the current
+	// track; payloads are built without the photo block for it until
+	// the track (and its supposed cover) changes.
+	noCoverThumb string
 }
+
+// richAutoRetryBackoff spaces auto-creation retries after a failed
+// send; creation is attempted again on the next player event after
+// the window (the rich player must appear, but not hammer the API).
+const richAutoRetryBackoff = 15 * time.Second
 
 type richUpdate struct {
 	snap   player.Snapshot
@@ -54,8 +67,10 @@ func (s *Service) handleRichPlayer(b *gotgbot.Bot, ctx *ext.Context) error {
 	snap, _ := s.players.Snapshot(ref)
 	snap.ChatID = ref.ID
 	if err := s.sendRichPlayer(snap); err != nil {
-		s.logger.Warn("rich player test failed", "chat_id", ref.ID, "error", err)
-		return s.reply(ctx, "❌ O player Rich de teste falhou: "+err.Error())
+		if s.logger != nil {
+			s.logger.Warn("rich player send failed", "chat_id", ref.ID, "error", err)
+		}
+		return s.reply(ctx, "❌ O player Rich falhou: "+err.Error())
 	}
 	return nil
 }
@@ -66,18 +81,39 @@ func (s *Service) handleRichPlayer(b *gotgbot.Bot, ctx *ext.Context) error {
 // (bad/expired thumbnail URL is the likely cause), it retries once
 // without the photo block.
 func (s *Service) sendRichPlayer(snap player.Snapshot) error {
-	msg, markup := richPlayerMessage(snap, true)
+	// New panels start with the queue retracted.
+	msg, markup := richPlayerMessageState(snap, true, false)
 	messageID, err := s.richSend(snap.ChatID, msg, markup)
+	failedThumb := ""
 	if err != nil && richHasPhoto(msg) {
-		s.logger.Warn("rich player rejected with cover, retrying without photo",
-			"chat_id", snap.ChatID, "error", err)
-		msg, markup = richPlayerMessage(snap, false)
+		if s.logger != nil {
+			s.logger.Warn("rich player rejected with cover, retrying without photo",
+				"chat_id", snap.ChatID, "error", err)
+		}
+		failedThumb = richThumbURL(snap)
+		msg, markup = richPlayerMessageState(snap, false, false)
 		messageID, err = s.richSend(snap.ChatID, msg, markup)
 	}
 	if err != nil {
 		return err
 	}
 	s.registerRichPanel(snap.ChatID, messageID, richSignature(msg, markup))
+	if failedThumb != "" {
+		s.richMu.Lock()
+		if p := s.richPanels[snap.ChatID]; p != nil {
+			p.noCoverThumb = failedThumb
+		}
+		s.richMu.Unlock()
+	}
+	s.richMu.Lock()
+	if s.richRetryAt != nil {
+		delete(s.richRetryAt, snap.ChatID)
+	}
+	s.richMu.Unlock()
+	// Playback is really starting: clean up the /play command and
+	// the Searching/Converting status (the classic render does the
+	// same via deletePending; the rich path owns it when it is main).
+	s.deletePending(snap.ChatID)
 	return nil
 }
 
@@ -97,6 +133,9 @@ func (s *Service) registerRichPanel(chatID, messageID int64, sig string) {
 	if oldID != 0 && oldID != messageID {
 		s.richDelete(chatID, oldID)
 	}
+	// Rich takes over the chat: remove any classic panel sent while
+	// the rich player did not exist yet, so the two never coexist.
+	s.deleteClassicPanel(chatID)
 }
 
 // clearRichPanel unregisters and deletes the chat's rich message
@@ -115,11 +154,69 @@ func (s *Service) clearRichPanel(chatID int64) {
 	}
 }
 
-// richNotify queues a realtime update for the chat's rich message,
-// if any. It never blocks the caller (player worker / ticker):
-// updates coalesce latest-wins in a per-chat drain goroutine.
+// setRichQueueOpen sets the server-side open state of the queue
+// details block (used by /queue to force it open).
+func (s *Service) setRichQueueOpen(chatID int64, open bool) {
+	s.richMu.Lock()
+	if p := s.richPanels[chatID]; p != nil {
+		p.queueOpen = open
+	}
+	s.richMu.Unlock()
+}
+
+// toggleRichQueue flips the queue details block's open state.
+func (s *Service) toggleRichQueue(chatID int64) {
+	s.richMu.Lock()
+	if p := s.richPanels[chatID]; p != nil {
+		p.queueOpen = !p.queueOpen
+	}
+	s.richMu.Unlock()
+}
+
+// richShouldAutoCreate reports whether a snapshot warrants creating
+// the rich panel when none is live. Only Playing/Paused qualify:
+// those states are set by the worker AFTER the voice-chat join
+// succeeded, so the player is verified to have a call before it is
+// ever sent. (Preparing snapshots have title/cover already, but
+// the join result is not known yet — creating then produced the
+// create-then-delete flash on join failure. The Searching status
+// covers the preparation phase instead.)
+func richShouldAutoCreate(snap player.Snapshot) bool {
+	return snap.State == player.StatePlaying || snap.State == player.StatePaused
+}
+
+func (s *Service) hasRichPanel(chatID int64) bool {
+	s.richMu.Lock()
+	defer s.richMu.Unlock()
+	return s.richPanels[chatID] != nil
+}
+
+// richActiveOrCreating reports whether a rich panel is live or its
+// auto-creation send is in flight — either way the classic panel
+// must stay silent (no duplicates during the creation window).
+func (s *Service) richActiveOrCreating(chatID int64) bool {
+	s.richMu.Lock()
+	defer s.richMu.Unlock()
+	return s.richPanels[chatID] != nil || s.richCreating[chatID]
+}
+
+// richNotify is the rich player's entry point for player events. If
+// a rich panel is live, the update coalesces latest-wins in a
+// per-chat drain goroutine (never blocks beyond that). If none is
+// live and the snapshot shows playback, the rich player is created
+// right away — the rich player must appear — with a short backoff
+// after a failed send so retries keep happening on later events
+// without hammering the API. The caller that claims creation sends
+// synchronously (one API call, like the classic first render);
+// concurrent notifies during creation return immediately.
 func (s *Service) richNotify(snap player.Snapshot, urgent bool) {
-	if snap.ChatID == 0 {
+	if snap.ChatID == 0 || s.isStopped(snap.ChatID) {
+		return
+	}
+	if isNoActiveVoiceChatSnapshot(snap) {
+		// No player for a track that cannot join: tear down any
+		// live rich panel (OnSnapshot sends the plain message).
+		s.clearRichPanel(snap.ChatID)
 		return
 	}
 	// Queue finished naturally: delete like stop does, instead of
@@ -128,22 +225,76 @@ func (s *Service) richNotify(snap player.Snapshot, urgent bool) {
 	if snap.State == player.StateIdle && snap.Current == nil &&
 		len(snap.Queue) == 0 && snap.LastError == "" && !snap.WaitingForVC {
 		s.clearRichPanel(snap.ChatID)
+		s.richMu.Lock()
+		if s.richRetryAt != nil {
+			delete(s.richRetryAt, snap.ChatID)
+		}
+		s.richMu.Unlock()
 		return
 	}
 	s.richMu.Lock()
 	p := s.richPanels[snap.ChatID]
-	if p == nil {
+	if p != nil {
+		p.pending = &richUpdate{snap: snap, urgent: urgent || (p.pending != nil && p.pending.urgent)}
+		start := !p.editing
+		if start {
+			p.editing = true
+		}
+		s.richMu.Unlock()
+		if snap.State == player.StatePlaying || snap.State == player.StatePaused {
+			// Playback really started (join verified): clean any
+			// pending /play command + Searching status. Idempotent
+			// (list is cleared on first call), so repeats are cheap.
+			s.deletePending(snap.ChatID)
+		}
+		if start {
+			go s.richDrain(snap.ChatID, p)
+		}
+		return
+	}
+	// No live panel: auto-create (claimed per chat, backed off on
+	// failure).
+	if !richShouldAutoCreate(snap) {
 		s.richMu.Unlock()
 		return
 	}
-	p.pending = &richUpdate{snap: snap, urgent: urgent || (p.pending != nil && p.pending.urgent)}
-	start := !p.editing
-	if start {
-		p.editing = true
+	if s.richCreating == nil {
+		s.richCreating = make(map[int64]bool)
+	}
+	if s.richCreating[snap.ChatID] {
+		s.richMu.Unlock()
+		return
+	}
+	if until, ok := s.richRetryAt[snap.ChatID]; ok && time.Now().Before(until) {
+		s.richMu.Unlock()
+		return
+	}
+	s.richCreating[snap.ChatID] = true
+	s.richMu.Unlock()
+
+	err := s.sendRichPlayer(snap)
+
+	s.richMu.Lock()
+	delete(s.richCreating, snap.ChatID)
+	if err != nil {
+		if s.richRetryAt == nil {
+			s.richRetryAt = make(map[int64]time.Time)
+		}
+		s.richRetryAt[snap.ChatID] = time.Now().Add(richAutoRetryBackoff)
 	}
 	s.richMu.Unlock()
-	if start {
-		go s.richDrain(snap.ChatID, p)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn("rich player auto-create failed, will retry",
+				"chat_id", snap.ChatID, "error", err)
+		}
+		// Immediate classic fallback for this event (the creating
+		// claim is already released, so the render guard lets it
+		// through); the retry above will replace it with the rich
+		// player and delete it on registration.
+		if s.bot != nil {
+			s.render(snap, false)
+		}
 	}
 }
 
@@ -183,7 +334,20 @@ func (s *Service) richDrain(chatID int64, p *richPanel) {
 			s.richMu.Unlock()
 		}
 
-		msg, markup := richPlayerMessage(upd.snap, true)
+		s.richMu.Lock()
+		if s.richPanels[chatID] != p {
+			p.editing = false
+			s.richMu.Unlock()
+			return
+		}
+		queueOpen := p.queueOpen
+		noCover := p.noCoverThumb
+		messageID := p.messageID
+		s.richMu.Unlock()
+
+		thumb := richThumbURL(upd.snap)
+		withCover := thumb == "" || thumb != noCover
+		msg, markup := richPlayerMessageState(upd.snap, withCover, queueOpen)
 		sig := richSignature(msg, markup)
 
 		s.richMu.Lock()
@@ -196,10 +360,30 @@ func (s *Service) richDrain(chatID int64, p *richPanel) {
 			s.richMu.Unlock()
 			continue
 		}
-		messageID := p.messageID
 		s.richMu.Unlock()
 
 		err := s.richEdit(chatID, messageID, msg, markup)
+		if err != nil && richHasPhoto(msg) && thumb != "" && thumb != noCover && parseRetryAfter(err) == 0 && !isNotModified(err) {
+			// The cover is the likely cause (bad/expired thumbnail):
+			// degrade to a coverless edit for this track instead of
+			// killing the realtime player, and remember the thumb so
+			// later edits do not resurrect the rejected photo.
+			msg2, markup2 := richPlayerMessageState(upd.snap, false, queueOpen)
+			sig2 := richSignature(msg2, markup2)
+			if err2 := s.richEdit(chatID, messageID, msg2, markup2); err2 == nil || isNotModified(err2) {
+				s.richMu.Lock()
+				if s.richPanels[chatID] == p {
+					p.noCoverThumb = thumb
+					p.sig = sig2
+					p.lastEdit = time.Now()
+					p.nextAllowed = time.Time{}
+				}
+				s.richMu.Unlock()
+				continue
+			} else {
+				err = err2
+			}
+		}
 		switch {
 		case err == nil || isNotModified(err):
 			s.richMu.Lock()
@@ -226,8 +410,10 @@ func (s *Service) richDrain(chatID int64, p *richPanel) {
 			// (unregistering below guarantees it is not repeated):
 			// a silently dead realtime player hid the frozen-bar
 			// bug, and final failures must stay visible.
-			s.logger.Warn("rich player edit failed, unregistering",
-				"chat_id", chatID, "error", err)
+			if s.logger != nil {
+				s.logger.Warn("rich player edit failed, unregistering",
+					"chat_id", chatID, "error", err)
+			}
 			s.richMu.Lock()
 			if s.richPanels[chatID] == p {
 				delete(s.richPanels, chatID)
@@ -316,9 +502,26 @@ func richPara(parts ...gotgbot.RichText) gotgbot.InputRichBlockParagraph {
 	return gotgbot.InputRichBlockParagraph{Text: gotgbot.RichTextArray(parts)}
 }
 
+// richThumbURL resolves the cover URL for a snapshot.
+func richThumbURL(snap player.Snapshot) string {
+	thumb := snap.CurrentThumbURL
+	if thumb == "" && snap.Current != nil {
+		thumb = snap.Current.ThumbnailURL
+	}
+	return richCoverURL(thumb, snap.CurrentWebpageURL)
+}
+
 // richPlayerMessage builds the rich blocks + controls markup for a
-// snapshot. withCover=false omits the photo block (retry path).
+// snapshot with the queue expanded (direct-construction helper).
 func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichMessage, *gotgbot.InlineKeyboardMarkup) {
+	return richPlayerMessageState(snap, withCover, true)
+}
+
+// richPlayerMessageState builds the rich blocks + controls markup
+// for a snapshot. withCover=false omits the photo block (degrade
+// path). queueOpen is the server-side open state of the queue
+// details block (see richQueueSection).
+func richPlayerMessageState(snap player.Snapshot, withCover bool, queueOpen bool) (gotgbot.InputRichMessage, *gotgbot.InlineKeyboardMarkup) {
 	title := snap.CurrentTitle
 	if snap.Current != nil && snap.Current.Title != "" {
 		title = snap.Current.Title
@@ -333,17 +536,13 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 			richPara(richText("Nada tocando no momento. Use /play <música>.")),
 		)
 		if len(snap.Queue) > 0 {
-			blocks = append(blocks, richQueueBlocks(snap)...)
+			blocks = append(blocks, richQueueSection(snap, queueOpen)...)
 		}
 		return gotgbot.InputRichMessage{Blocks: blocks}, nil
 	}
 
-	thumb := snap.CurrentThumbURL
-	if thumb == "" && snap.Current != nil {
-		thumb = snap.Current.ThumbnailURL
-	}
-	thumb = richCoverURL(thumb, snap.CurrentWebpageURL)
-	if withCover && (strings.HasPrefix(thumb, "https://") || strings.HasPrefix(thumb, "http://")) {
+	thumb := richThumbURL(snap)
+	if withCover && strings.HasPrefix(thumb, "https://") {
 		blocks = append(blocks, gotgbot.InputRichBlockPhoto{
 			Photo: gotgbot.InputMediaPhoto{Media: gotgbot.InputFileByURL(thumb)},
 		})
@@ -380,9 +579,13 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 		if pos > snap.Current.Duration {
 			pos = snap.Current.Duration
 		}
+		// Original player's bar: 20 cells ▰/▱ (half-painted ◧ at
+		// the playhead) and pos / total via
+		// the classic formatDuration (elapsed is empty at 0, e.g.
+		// "▱▱▱▱▱▱▱▱▱▱  / 2:38").
 		blocks = append(blocks, richPara(richText(fmt.Sprintf("%s %s / %s",
-			richProgressBar(pos, snap.Current.Duration),
-			richClock(pos), richClock(snap.Current.Duration)))))
+			progressBar(pos, snap.Current.Duration),
+			formatDuration(pos), formatDuration(snap.Current.Duration)))))
 	}
 
 	// Requester (and loop) under the progress bar; no source label.
@@ -403,8 +606,15 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 		blocks = append(blocks, richPara(meta...))
 	}
 
+	// Surface idle errors the way the classic panel does (the
+	// no-active-voice-chat case is intercepted earlier and never
+	// builds a rich player at all).
+	if snap.LastError != "" && snap.State == player.StateIdle {
+		blocks = append(blocks, richPara(richText("⚠️ "+snap.LastError)))
+	}
+
 	if len(snap.Queue) > 0 {
-		blocks = append(blocks, richQueueBlocks(snap)...)
+		blocks = append(blocks, richQueueSection(snap, queueOpen)...)
 	}
 
 	svc := &Service{}
@@ -417,6 +627,34 @@ func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichM
 // no "A seguir" header, no collapsible "Ver fila"). The rest is
 // summarized in one line pointing at /fila.
 const richQueueLimit = 5
+
+// richQueueSection renders the queue inside the player message: a
+// 📃 toggle button (server-side state, so it persists across the
+// frequent progress edits — native summary taps never reach the
+// bot and clients honor IsOpen from each resent payload) plus the
+// native collapsible details block whose content is the track
+// list. Tapping the summary also expands/collapses instantly in
+// the client (a peek until the next edit).
+func richQueueSection(snap player.Snapshot, queueOpen bool) []gotgbot.InputRichBlock {
+	label := "📃 Ver fila"
+	if queueOpen {
+		label = "📃 Recolher"
+	}
+	toggle := gotgbot.InputRichBlockButtons{Buttons: []gotgbot.RichMessageButton{
+		{
+			Text:         richText(label),
+			Style:        btnBlue,
+			CallbackData: fmt.Sprintf("controls queue %d", snap.ChatID),
+		},
+	}}
+	summary := fmt.Sprintf("📃 Fila: %d %s", len(snap.Queue), richFaixas(len(snap.Queue)))
+	details := gotgbot.InputRichBlockDetails{
+		Summary: gotgbot.RichTextBold{Text: richText(summary)},
+		Blocks:  richQueueBlocks(snap),
+		IsOpen:  queueOpen,
+	}
+	return []gotgbot.InputRichBlock{toggle, details}
+}
 
 // richQueueBlocks renders the queue inline: each track is a list
 // item with bold title, artist · requester · duration, and
@@ -467,42 +705,6 @@ func richQueueBlocks(snap player.Snapshot) []gotgbot.InputRichBlock {
 	return blocks
 }
 
-// richProgressBar is the character progress bar (Rich Messages have
-// no native progress block and RichText has no font color, so it
-// stays in the text color). It uses ● ━ ─, which render in both
-// Telegram Desktop and Android; the v1 ▰▱ glyphs showed as tofu
-// boxes in both clients (Gabriel's screenshots).
-func richProgressBar(pos, total time.Duration) string {
-	if total <= 0 {
-		return ""
-	}
-	const cells = 16
-	filled := int(pos * time.Duration(cells) / total)
-	if filled < 0 {
-		filled = 0
-	}
-	if filled > cells {
-		filled = cells
-	}
-	if filled == cells {
-		return strings.Repeat("━", cells-1) + "●"
-	}
-	return strings.Repeat("━", filled) + "●" + strings.Repeat("─", cells-filled-1)
-}
-
-// richClock formats a position/duration always showing a value:
-// formatDuration returns "" for 0, which made the elapsed time
-// vanish at the start of a track (" / 2:38" in the v1 screenshots).
-func richClock(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	if s := formatDuration(d); s != "" {
-		return s
-	}
-	return "0:00"
-}
-
 func richFaixas(n int) string {
 	if n == 1 {
 		return "faixa"
@@ -515,9 +717,20 @@ func richFaixas(n int) string {
 // known. maxresdefault is avoided: it 404s on many videos, which
 // would cost the cover entirely via the no-photo retry.
 func richCoverURL(thumb, webpage string) string {
+	// Known cover hosts support HTTPS; upgrade so the photo block
+	// (HTTPS-only) can use them instead of dropping the cover.
+	if strings.HasPrefix(thumb, "http://i.ytimg.com/") || strings.HasPrefix(thumb, "http://yt3.googleusercontent.com/") {
+		thumb = "https://" + strings.TrimPrefix(thumb, "http://")
+	}
+	// Tolerate query strings when matching the small-thumbnail
+	// suffixes (the upgraded URL drops the query).
+	base := thumb
+	if i := strings.Index(base, "?"); i >= 0 {
+		base = base[:i]
+	}
 	for _, small := range []string{"/default.jpg", "/mqdefault.jpg", "/sddefault.jpg"} {
-		if strings.HasSuffix(thumb, small) {
-			return strings.TrimSuffix(thumb, small) + "/hqdefault.jpg"
+		if strings.HasSuffix(base, small) {
+			return strings.TrimSuffix(base, small) + "/hqdefault.jpg"
 		}
 	}
 	if thumb != "" {

@@ -45,9 +45,9 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | `/pause` / `/resume` | Membros | Pausa/continua (retoma fila parada) |
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
-| `/richplayer` | Membros | Teste: manda o player em Rich Message (`sendRichMessage`) atualizando em tempo real — capa, título, progresso andando, fila inline embaixo do "Pedido por" e controles sem botão de fila; não substitui o painel |
+| `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 5 controles); o painel clássico é só fallback se a criação do rich falhar |
 
-Os botões do painel (só ícones, callbacks `controls …`) fazem o mesmo — pausar/retomar (`II`/`▷`), ±30s, pular (`‣‣I`), fila, loop (`⥁`), parar (`▢`) — e qualquer membro do grupo pode usá-los; controles são verdes tocando (vermelho no play/pause quando pausado, e o parar é sempre vermelho). Na fila, cada música tem botões de tocar agora e excluir. O parar apaga o painel sem enviar outro player. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; o botão `📃 Ver fila`/`📃 Recolher` grava o estado no servidor para ele persistir entre as edições de progresso — tocar no resumo também expande na hora, como espiada), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 
 ## Pré-requisitos
 

@@ -254,7 +254,9 @@ func TestJoinFailureVisibleAndRequeued(t *testing.T) {
 	}
 	waitFor(t, "join failure surfaced", func() bool {
 		snap, _ := m.Snapshot(testRef)
-		return strings.Contains(snap.LastError, "no active voice chat") && len(snap.Queue) == 1
+		// Track is preserved at the front (surfaced as current);
+		// snap.Queue excludes the surfaced front track.
+		return strings.Contains(snap.LastError, "no active voice chat") && snap.CurrentTitle == "songA"
 	})
 	if got := voice.musicCount("songA#"); got != 0 {
 		t.Fatalf("songA played %d frames despite join failure", got)

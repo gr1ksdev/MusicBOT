@@ -347,6 +347,12 @@ func TestSnapshotUsesQueueFrontMetadataBeforePop(t *testing.T) {
 	if !snap.WaitingForVC {
 		t.Error("expected WaitingForVC=true for idle queued player")
 	}
+	// The surfaced front track is the now-current surface: it must
+	// not also appear in snap.Queue (it used to flash in the queue
+	// list and vanish at pop time).
+	if len(snap.Queue) != 0 {
+		t.Errorf("surfaced front track repeated in Queue: %v", snap.Queue)
+	}
 }
 
 func TestKeepAliveStaysJoinedBetweenTracks(t *testing.T) {

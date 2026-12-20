@@ -33,7 +33,7 @@ func TestPanelCaptionClickableTitleAndProgress(t *testing.T) {
 	if !strings.Contains(caption, wantLink) {
 		t.Errorf("caption missing escaped clickable title\nwant substring: %s\ngot:\n%s", wantLink, caption)
 	}
-	if !strings.Contains(caption, "▰▰▰▰▰▱▱▱▱▱ 1:40 / 3:20") {
+	if !strings.Contains(caption, strings.Repeat("▰", 10)+strings.Repeat("▱", 10)+" 1:40 / 3:20") {
 		t.Errorf("caption missing progress bar\n%s", caption)
 	}
 	if !strings.Contains(caption, "@a&lt;b&gt;") {
@@ -55,49 +55,35 @@ func TestPanelKeyboardIconOnlyNoFonte(t *testing.T) {
 		CurrentWebpageURL: "https://music.youtube.com/watch?v=abc",
 	}
 	kb := svc.panelKeyboard(snap, 7, "player")
-	for _, row := range kb.InlineKeyboard {
-		for _, btn := range row {
-			if btn.Url != "" {
-				t.Errorf("URL button must not exist (Fonte removed), got %q -> %s", btn.Text, btn.Url)
-			}
-			if btn.CallbackData == "controls pause -1001234567890" {
-				if btn.Text != "II" {
-					t.Errorf("pause button = %q, want icon-only II", btn.Text)
-				}
-				if btn.Style != "success" {
-					t.Errorf("pause button style = %q, want success (green) while playing", btn.Style)
-				}
-			}
-			if btn.CallbackData == "controls skip -1001234567890" && btn.Text != "‣‣I" {
-				t.Errorf("skip button = %q, want icon-only ‣‣I", btn.Text)
-			}
-			if btn.CallbackData == "controls stop -1001234567890" {
-				if btn.Text != "▢" {
-					t.Errorf("stop button = %q, want ▢", btn.Text)
-				}
-				if btn.Style != "danger" {
-					t.Errorf("stop button style = %q, want danger (red)", btn.Style)
-				}
-			}
-			if btn.CallbackData == "controls replay -1001234567890" && btn.Text != "⥁" {
-				t.Errorf("replay button = %q, want ⥁", btn.Text)
-			}
+	if len(kb.InlineKeyboard) != 1 || len(kb.InlineKeyboard[0]) != 4 {
+		t.Fatalf("keyboard = %+v, want a single row of 4 action buttons (one toggle slot)", kb.InlineKeyboard)
+	}
+	row := kb.InlineKeyboard[0]
+	want := []struct{ text, cb, style string }{
+		{"II", "controls pause -1001234567890", "danger"}, // pause takes the play slot while playing
+		{"⥁", "controls replay -1001234567890", "primary"},
+		{"‣‣I", "controls skip -1001234567890", "primary"},
+		{"▢", "controls stop -1001234567890", "danger"},
+	}
+	for i, w := range want {
+		b := row[i]
+		if b.Text != w.text || b.CallbackData != w.cb || b.Style != w.style {
+			t.Errorf("button[%d] = %+v, want {%q %q %q}", i, b, w.text, w.cb, w.style)
+		}
+		if b.Url != "" {
+			t.Errorf("button[%d] has URL %q (Fonte removed)", i, b.Url)
 		}
 	}
 
 	snap.Paused = true
+	snap.State = player.StatePaused
 	kb = svc.panelKeyboard(snap, 7, "player")
-	for _, row := range kb.InlineKeyboard {
-		for _, btn := range row {
-			if btn.CallbackData == "controls resume -1001234567890" {
-				if btn.Text != "▷" {
-					t.Errorf("paused resume button = %q, want icon-only ▷", btn.Text)
-				}
-				if btn.Style != "danger" {
-					t.Errorf("paused resume button style = %q, want danger (red)", btn.Style)
-				}
-			}
-		}
+	play := kb.InlineKeyboard[0][0]
+	if play.Text != "▷" || play.CallbackData != "controls resume -1001234567890" || play.Style != "success" {
+		t.Errorf("paused toggle = %+v, want ▷ resume success (green)", play)
+	}
+	if len(kb.InlineKeyboard[0]) != 4 {
+		t.Errorf("paused row buttons = %d, want 4 (toggle only, no separate pause)", len(kb.InlineKeyboard[0]))
 	}
 }
 

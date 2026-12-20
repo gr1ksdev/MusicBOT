@@ -808,15 +808,23 @@ func (p *ChatPlayer) snapshotLocked() Snapshot {
 		snap.CurrentArtist = p.currentEntry.Artist
 		snap.CurrentWebpageURL = p.currentEntry.WebpageURL
 	} else if len(p.queue) > 0 {
-		// Nothing popped yet (just enqueued): surface the queue-front
-		// track's metadata so the first panel already has thumb/link.
+		// Nothing popped yet (just enqueued, or put back at the front
+		// after a join failure): surface the queue-front track's
+		// metadata so the first panel already has thumb/link.
 		e := p.queue[0]
 		snap.CurrentTitle = e.Title
 		snap.CurrentThumbURL = e.ThumbnailURL
 		snap.CurrentArtist = e.Artist
 		snap.CurrentWebpageURL = e.WebpageURL
+		// The surfaced front track is the now-current surface, so
+		// snap.Queue excludes it below: it used to appear in the
+		// queue list and then vanish at pop time.
+		snap.Queue = append([]*QueueEntry(nil), p.queue[1:]...)
 	}
-	if len(p.queue) > 0 {
+	if snap.Queue == nil && p.currentEntry != nil && len(p.queue) > 0 {
+		snap.Queue = append([]*QueueEntry(nil), p.queue...)
+	}
+	if snap.Current != nil && len(p.queue) > 0 {
 		snap.Queue = append([]*QueueEntry(nil), p.queue...)
 	}
 	if p.state == StateIdle && len(p.queue) > 0 && !p.running {

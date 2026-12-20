@@ -64,11 +64,23 @@ type Service struct {
 
 	richMu     sync.Mutex
 	richPanels map[int64]*richPanel
+	// richCreating guards concurrent auto-creation sends per chat;
+	// richRetryAt backs off auto-creation after a failed send.
+	richCreating map[int64]bool
+	richRetryAt  map[int64]time.Time
 
-	mu       sync.Mutex
-	panels   map[int64]*panelState
-	pending  map[int64][]pendingMsgs
-	renderMu sync.Mutex // serializes panel renders to avoid duplicate panels
+	mu      sync.Mutex
+	panels  map[int64]*panelState
+	pending map[int64][]pendingMsgs
+	// stopped marks chats where playback was explicitly stopped:
+	// all renders/edits are suppressed until the next /play, so a
+	// stop never sends an empty player (worker/ticker/drain
+	// notifications during teardown included).
+	stopped map[int64]bool
+	// joinErrNotified dedupes the plain "no active voice chat"
+	// message per failure episode (error text per chat).
+	joinErrNotified map[int64]string
+	renderMu        sync.Mutex // serializes panel renders to avoid duplicate panels
 }
 
 func New(b *gotgbot.Bot, players *player.Manager, logger *slog.Logger, cacheDir, ffmpegPath string) *Service {
@@ -80,15 +92,19 @@ func New(b *gotgbot.Bot, players *player.Manager, logger *slog.Logger, cacheDir,
 		thumbDir = filepath.Join(cacheDir, "thumbs")
 	}
 	svc := &Service{
-		bot:        b,
-		players:    players,
-		logger:     logger,
-		thumbDir:   thumbDir,
-		ffmpegPath: ffmpegPath,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		panels:     make(map[int64]*panelState),
-		pending:    make(map[int64][]pendingMsgs),
-		richPanels: make(map[int64]*richPanel),
+		bot:             b,
+		players:         players,
+		logger:          logger,
+		thumbDir:        thumbDir,
+		ffmpegPath:      ffmpegPath,
+		httpClient:      &http.Client{Timeout: 10 * time.Second},
+		panels:          make(map[int64]*panelState),
+		pending:         make(map[int64][]pendingMsgs),
+		stopped:         make(map[int64]bool),
+		joinErrNotified: make(map[int64]string),
+		richPanels:      make(map[int64]*richPanel),
+		richCreating:    make(map[int64]bool),
+		richRetryAt:     make(map[int64]time.Time),
 	}
 	go svc.progressTicker()
 	return svc
@@ -113,14 +129,96 @@ func (s *Service) Register(dispatcher *ext.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("controls "), s.handleCallback))
 }
 
-// OnSnapshot is the player.Manager update callback: it (re)renders the
-// now-playing panel for the snapshot's chat.
+// markStopped suppresses every player render/edit for the chat
+// until the next /play (clearStopped). Set BEFORE calling
+// players.Stop so even the stop-transition notifications (worker
+// teardown, ticker, rich drain) stay silent: stopping sends
+// nothing at all.
+func (s *Service) markStopped(chatID int64) {
+	s.mu.Lock()
+	if s.stopped == nil {
+		s.stopped = make(map[int64]bool)
+	}
+	s.stopped[chatID] = true
+	s.mu.Unlock()
+}
+
+func (s *Service) clearStopped(chatID int64) {
+	s.mu.Lock()
+	delete(s.stopped, chatID)
+	s.mu.Unlock()
+}
+
+func (s *Service) isStopped(chatID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped[chatID]
+}
+
+// isNoActiveVoiceChatSnapshot reports the join-failed, waiting
+// state: worker idle, nothing current, LastError is the join
+// failure ("no active voice chat ..."). The track was requeued at
+// the front; no player should be shown for this — a plain message
+// saying there is no call is sent instead (once per episode).
+func isNoActiveVoiceChatSnapshot(snap player.Snapshot) bool {
+	return snap.State == player.StateIdle && snap.Current == nil &&
+		strings.Contains(snap.LastError, "no active voice chat")
+}
+
+const noActiveVoiceChatText = "⏳ Nenhuma call de voz ativa neste grupo.\n" +
+	"Um admin precisa iniciar a chamada e depois usar /resume — a música continua na fila."
+
+// notifyJoinErrorOnce sends the plain no-call message at most once
+// per failure episode (same error text). Reports whether this call
+// claimed the episode.
+func (s *Service) notifyJoinErrorOnce(snap player.Snapshot) bool {
+	s.mu.Lock()
+	if s.joinErrNotified == nil {
+		s.joinErrNotified = make(map[int64]string)
+	}
+	if s.joinErrNotified[snap.ChatID] == snap.LastError && snap.LastError != "" {
+		s.mu.Unlock()
+		return false
+	}
+	s.joinErrNotified[snap.ChatID] = snap.LastError
+	s.mu.Unlock()
+	if s.bot != nil {
+		if _, err := s.bot.SendMessage(snap.ChatID, noActiveVoiceChatText, &gotgbot.SendMessageOpts{}); err != nil && s.logger != nil {
+			s.logger.Debug("send no-active-voice-chat notice failed", "chat_id", snap.ChatID, "error", err)
+		}
+	}
+	return true
+}
+
+func (s *Service) clearJoinErrorEpisode(chatID int64) {
+	s.mu.Lock()
+	delete(s.joinErrNotified, chatID)
+	s.mu.Unlock()
+}
+
+// OnSnapshot is the player.Manager update callback. The rich player
+// is the main player: richNotify creates it automatically on first
+// playback and edits it in place; the classic panel render is the
+// fallback (suppressed while a rich panel is live, see render).
 func (s *Service) OnSnapshot(snap player.Snapshot) {
-	if snap.ChatID == 0 {
+	if snap.ChatID == 0 || s.isStopped(snap.ChatID) {
 		return
 	}
-	s.render(snap, false)
+	if isNoActiveVoiceChatSnapshot(snap) {
+		// No call open: tear down any player, clean up the /play
+		// command + Searching status, and say so in a plain message
+		// (once per episode) instead of opening a player for a
+		// track that cannot play.
+		s.clearPanel(snap.ChatID)
+		s.deletePending(snap.ChatID)
+		s.notifyJoinErrorOnce(snap)
+		return
+	}
+	if snap.State == player.StatePlaying || snap.State == player.StatePaused {
+		s.clearJoinErrorEpisode(snap.ChatID)
+	}
 	s.richNotify(snap, true)
+	s.render(snap, false)
 }
 
 // ---------- helpers ----------
@@ -193,6 +291,32 @@ func (s *Service) editStatus(chatID, messageID int64, text string) {
 		Text:      text,
 	}); err != nil && !isNotModified(err) {
 		s.logger.Debug("edit status failed", "chat_id", chatID, "error", err)
+	}
+}
+
+// editQueueNotice turns the status message into the standalone
+// "added to queue" notice with a 🗑 button that deletes the notice
+// itself (controls delnotice <chatID> <messageID>).
+func (s *Service) editQueueNotice(chatID, messageID int64, text string) {
+	if messageID == 0 {
+		return
+	}
+	markup := gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{
+		{
+			Text:         "🗑",
+			CallbackData: fmt.Sprintf("controls delnotice %d %d", chatID, messageID),
+			Style:        btnRed,
+		},
+	}}}
+	if _, _, err := s.bot.EditMessageText(&gotgbot.EditMessageTextOpts{
+		ChatId:      chatID,
+		MessageId:   messageID,
+		Text:        text,
+		ReplyMarkup: markup,
+	}); err != nil && !isNotModified(err) {
+		if s.logger != nil {
+			s.logger.Debug("edit queue notice failed", "chat_id", chatID, "error", err)
+		}
 	}
 }
 
@@ -320,9 +444,9 @@ func formatDuration(d time.Duration) string {
 func (s *Service) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 	return s.reply(ctx, "🎵 Music Bot\n\n"+
 		"Use /play <nome ou URL> num supergrupo com voice chat ativo.\n"+
-		"Depois use os botões do painel para pausar, pular, voltar/avançar e ver a fila.\n\n"+
+		"Depois use os botões do player para pausar, pular, repetir e ver a fila.\n\n"+
 		"Comandos: /play /queue /now /skip /pause /resume /stop /seek <segundos>\n"+
-		"Teste: /richplayer manda o player em Rich Message, atualizando em tempo real.")
+		"O player principal é a Rich Message (criada sozinha ao tocar); /richplayer reenvia/atualiza.")
 }
 
 func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -345,6 +469,11 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	// in the starts-now case below. Registering it before Enqueue would
 	// let the Enqueue notify render delete the status before we can
 	// turn it into a queue notice.
+	// A fresh /play lifts any stop suppression so playback renders
+	// again (the Enqueue notify below is the first snapshot), and
+	// re-arms the no-call notice for a new failure episode.
+	s.clearStopped(ref.ID)
+	s.clearJoinErrorEpisode(ref.ID)
 	snap, _, added, err := s.players.Enqueue(context.Background(), ref, query, name, userID)
 	if err != nil {
 		if status != nil {
@@ -368,7 +497,7 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		// panel renders) and delete only the /play command message.
 		// The existing panel is merely edited (queue count) by render.
 		if status != nil {
-			s.editStatus(ref.ID, status.MessageId, queueNoticeText(firstTitle, added))
+			s.editQueueNotice(ref.ID, status.MessageId, queueNoticeText(firstTitle, added))
 		} else {
 			_ = s.reply(ctx, queueNoticeText(firstTitle, added))
 		}
@@ -404,11 +533,23 @@ func (s *Service) handleQueue(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /queue num supergrupo. 🎧")
 	}
-	s.setView(ref.ID, "queue")
 	snap, ok := s.players.Snapshot(ref)
 	if !ok || (snap.Current == nil && len(snap.Queue) == 0 && snap.CurrentTitle == "") {
 		return s.reply(ctx, "📃 A fila está vazia. Use /play <música>.")
 	}
+	if isNoActiveVoiceChatSnapshot(snap) {
+		return s.reply(ctx, noActiveVoiceChatText)
+	}
+	// Rich is main: force its inline queue open instead of opening
+	// the classic queue view next to it. Classic queue view remains
+	// the fallback when no rich panel could be created.
+	s.richNotify(snap, true)
+	if s.richActiveOrCreating(ref.ID) {
+		s.setRichQueueOpen(ref.ID, true)
+		s.richNotify(snap, true)
+		return nil
+	}
+	s.setView(ref.ID, "queue")
 	s.render(snap, true)
 	return nil
 }
@@ -422,6 +563,15 @@ func (s *Service) handleNow(b *gotgbot.Bot, ctx *ext.Context) error {
 	snap, ok := s.players.Snapshot(ref)
 	if !ok || (snap.Current == nil && len(snap.Queue) == 0 && snap.CurrentTitle == "") {
 		return s.reply(ctx, "Nada tocando no momento. Use /play <música>.")
+	}
+	if isNoActiveVoiceChatSnapshot(snap) {
+		return s.reply(ctx, noActiveVoiceChatText)
+	}
+	// Rich is main: refresh/create it; classic render is the fallback
+	// when no rich panel could be created (send failing/backing off).
+	s.richNotify(snap, true)
+	if s.richActiveOrCreating(ref.ID) {
+		return nil
 	}
 	s.render(snap, true)
 	return nil
@@ -459,6 +609,9 @@ func (s *Service) handleResume(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /resume num supergrupo. 🎧")
 	}
+	// An explicit /resume is a new attempt: allow the no-call
+	// message to fire again if this attempt also fails to join.
+	s.clearJoinErrorEpisode(ref.ID)
 	snap, _ := s.players.Snapshot(ref)
 	if snap.Paused {
 		s.players.TogglePause(ref)
@@ -483,6 +636,7 @@ func (s *Service) handleStop(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /stop num supergrupo. 🎧")
 	}
+	s.markStopped(ref.ID)
 	_, had := s.players.Stop(ref)
 	s.clearPanel(ref.ID)
 	if !had {
@@ -545,6 +699,16 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 
 	switch action {
 	case "queue":
+		if s.hasRichPanel(chatID) {
+			// Rich player: flip the persisted queue state; the
+			// edit that follows carries it as IsOpen.
+			s.toggleRichQueue(chatID)
+			if snap, ok := s.players.Snapshot(ref); ok {
+				s.richNotify(snap, true)
+			}
+			answer("")
+			return nil
+		}
 		s.setView(chatID, "queue")
 		answer("")
 	case "back":
@@ -578,6 +742,7 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		}
 		answer("⏭ Pulando")
 	case "stop":
+		s.markStopped(chatID)
 		s.players.Stop(ref)
 		s.clearPanel(chatID)
 		answer("⏹ Parado")
@@ -595,6 +760,22 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 	case "seekfwd":
 		s.players.Seek(ref, 30*time.Second)
 		answer("⏩ +30s")
+	case "delnotice":
+		if len(fields) < 4 {
+			answer("Botão inválido.")
+			return nil
+		}
+		targetID, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			answer("Botão inválido.")
+			return nil
+		}
+		if _, err := b.DeleteMessage(chatID, targetID, nil); err != nil {
+			answer("Não consegui apagar (sem permissão?)")
+			return nil
+		}
+		answer("🗑 Mensagem apagada")
+		return nil
 	case "playnow", "del":
 		if len(fields) < 4 {
 			answer("Botão inválido.")
@@ -635,6 +816,13 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 // its tracked messageID is cleared so renders stop resurrecting it.
 func (s *Service) clearPanel(chatID int64) {
 	s.clearRichPanel(chatID)
+	s.deleteClassicPanel(chatID)
+}
+
+// deleteClassicPanel deletes the classic panel message (best-effort)
+// and resets its tracking state. Also used when a rich panel takes
+// over a chat, so the two players never coexist.
+func (s *Service) deleteClassicPanel(chatID int64) {
 	s.mu.Lock()
 	p := s.panels[chatID]
 	var messageID int64
@@ -651,7 +839,7 @@ func (s *Service) clearPanel(chatID int64) {
 	s.mu.Unlock()
 	if messageID != 0 && s.bot != nil {
 		if _, err := s.bot.DeleteMessage(chatID, messageID, nil); err != nil && s.logger != nil {
-			s.logger.Debug("delete panel on stop failed", "chat_id", chatID, "error", err)
+			s.logger.Debug("delete classic panel failed", "chat_id", chatID, "error", err)
 		}
 	}
 }
@@ -667,6 +855,9 @@ func (s *Service) setView(chatID int64, view string) {
 // ---------- panel rendering ----------
 
 func (s *Service) render(snap player.Snapshot, force bool) {
+	if s.isStopped(snap.ChatID) || isNoActiveVoiceChatSnapshot(snap) {
+		return
+	}
 	// Renders arrive from many goroutines (enqueue handler, playback
 	// worker, button callbacks). Serialize the whole read-decide-send
 	// cycle or two concurrent renders can both decide to send a new
@@ -699,6 +890,15 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 		gen = 1
 	}
 	s.mu.Unlock()
+
+	// The rich player is main: while one is live (or being created)
+	// for this chat, the classic panel NEVER renders — any view,
+	// forced or not. (The stale "queue" view in particular used to
+	// leak classic renders alongside the rich player.) Without a
+	// rich panel this is the fallback path and renders as before.
+	if s.richActiveOrCreating(snap.ChatID) {
+		return
+	}
 
 	caption, sig := s.panelCaption(snap, view)
 	thumbURL := snap.CurrentThumbURL
@@ -987,15 +1187,34 @@ func progressBar(pos, total time.Duration) string {
 	if total <= 0 {
 		return ""
 	}
-	const cells = 10
-	filled := int(pos * time.Duration(cells) / total)
-	if filled < 0 {
-		filled = 0
+	// 20 cells for finer granularity; the boundary cell is drawn
+	// half-painted (◧) while the playhead is inside it, so progress
+	// moves in half-cell steps instead of jumping whole squares.
+	const cells = 20
+	if pos < 0 {
+		pos = 0
 	}
-	if filled > cells {
-		filled = cells
+	if pos > total {
+		pos = total
 	}
-	return strings.Repeat("▰", filled) + strings.Repeat("▱", cells-filled)
+	scaled := int64(pos) * cells
+	full := int(scaled / int64(total))
+	frac := float64(scaled%int64(total)) / float64(total)
+	if full >= cells {
+		return strings.Repeat("▰", cells)
+	}
+	b := strings.Builder{}
+	b.WriteString(strings.Repeat("▰", full))
+	used := full
+	if frac >= 0.75 {
+		b.WriteString("▰")
+		used++
+	} else if frac >= 0.25 {
+		b.WriteString("◧")
+		used++
+	}
+	b.WriteString(strings.Repeat("▱", cells-used))
+	return b.String()
 }
 
 func thumbKeyOf(snap player.Snapshot) string {
@@ -1078,10 +1297,12 @@ func queueSig(queue []*player.QueueEntry) string {
 // queue view (the caption notes when more exist).
 const queueButtonLimit = 10
 
-// Button styles (Telegram Bot API): "success" = green, "danger" = red.
+// Button styles (Telegram Bot API): "success" = green, "danger" = red,
+// "primary" = blue.
 const (
 	btnGreen = "success"
 	btnRed   = "danger"
+	btnBlue  = "primary"
 )
 
 func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) gotgbot.InlineKeyboardMarkup {
@@ -1113,42 +1334,31 @@ func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) go
 			})
 		}
 		rows = append(rows, []gotgbot.InlineKeyboardButton{
-			{Text: "⬅️", CallbackData: cb("back"), Style: btnGreen},
+			{Text: "⬅️", CallbackData: cb("back"), Style: btnBlue},
 		})
 		return gotgbot.InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 
-	// Icon-only buttons (no text labels). Colors: controls green while
-	// playing; the play/pause toggle turns red while paused; stop is
-	// always red.
-	toggleBtn := gotgbot.InlineKeyboardButton{Text: "II", CallbackData: cb("pause"), Style: btnGreen}
+	// Single row for both the rich (main) and classic (fallback)
+	// players. Play and pause are ONE slot, not two buttons: it
+	// shows II (pause, red) while playing/pausable and ▷ (resume,
+	// green) while paused — the pause icon takes the play icon's
+	// place. Replay and skip are blue; stop is always red.
+	toggleBtn := gotgbot.InlineKeyboardButton{Text: "II", CallbackData: cb("pause"), Style: btnRed}
 	if snap.Paused {
 		toggleBtn.Text = "▷"
 		toggleBtn.CallbackData = cb("resume")
-		toggleBtn.Style = btnRed
+		toggleBtn.Style = btnGreen
 	}
 	loopLabel := "⥁"
 	if snap.Loop {
 		loopLabel = "⥁✓"
 	}
-	secondRow := []gotgbot.InlineKeyboardButton{
-		{Text: "📃", CallbackData: cb("queue"), Style: btnGreen},
-		{Text: loopLabel, CallbackData: cb("replay"), Style: btnGreen},
-		{Text: "▢", CallbackData: cb("stop"), Style: btnRed},
-	}
-	if view == "rich" {
-		// Rich player (approved mockup): the queue lives inline in
-		// the message, so no 📃 queue button — loop + stop only.
-		secondRow = secondRow[1:]
-	}
 
-	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
-		{
-			{Text: "⏪", CallbackData: cb("seekback"), Style: btnGreen},
-			toggleBtn,
-			{Text: "⏩", CallbackData: cb("seekfwd"), Style: btnGreen},
-			{Text: "‣‣I", CallbackData: cb("skip"), Style: btnGreen},
-		},
-		secondRow,
-	}}
+	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{
+		toggleBtn,
+		{Text: loopLabel, CallbackData: cb("replay"), Style: btnBlue},
+		{Text: "‣‣I", CallbackData: cb("skip"), Style: btnBlue},
+		{Text: "▢", CallbackData: cb("stop"), Style: btnRed},
+	}}}
 }

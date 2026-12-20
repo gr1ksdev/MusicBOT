@@ -51,31 +51,27 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 		t.Fatalf("first block = %v, want photo cover first", types)
 	}
 	joined := strings.Join(types, ",")
-	for _, want := range []string{"heading", "list"} {
+	for _, want := range []string{"heading"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("blocks %v missing %s", types, want)
 		}
 	}
-	for _, bad := range []string{"divider", "table", "details"} {
+	for _, bad := range []string{"divider", "table"} {
 		if strings.Contains(joined, bad) {
-			t.Fatalf("blocks %v still contain %s (v4 mockup has none)", types, bad)
+			t.Fatalf("main player blocks %v contain %s", types, bad)
 		}
 	}
-	if markup == nil || len(markup.InlineKeyboard) != 2 {
-		t.Fatalf("markup = %+v, want 2 control rows", markup)
+	if markup == nil || len(markup.InlineKeyboard) != 1 || len(markup.InlineKeyboard[0]) != 4 {
+		t.Fatalf("markup = %+v, want a single row of 4 action buttons", markup)
 	}
-	// Controls reuse the existing callbacks with Gabriel's colors.
-	toggle := markup.InlineKeyboard[0][1]
-	if toggle.CallbackData != "controls pause -100123" || toggle.Style != btnGreen {
-		t.Fatalf("toggle = %+v", toggle)
+	// One toggle slot: while playing it shows II (pause) in red;
+	// replay/skip blue, stop red — [[II][⥁][‣‣I][▢]].
+	toggle := markup.InlineKeyboard[0][0]
+	if toggle.Text != "II" || toggle.CallbackData != "controls pause -100123" || toggle.Style != btnRed {
+		t.Fatalf("toggle (playing) = %+v, want II/pause/danger", toggle)
 	}
-	// Second row is loop + stop: no 📃 queue button in the rich
-	// player (the queue is inline in the message).
-	if len(markup.InlineKeyboard[1]) != 2 {
-		t.Fatalf("second row = %+v, want loop+stop only", markup.InlineKeyboard[1])
-	}
-	stop := markup.InlineKeyboard[1][1]
-	if stop.CallbackData != "controls stop -100123" || stop.Style != btnRed {
+	stop := markup.InlineKeyboard[0][3]
+	if stop.Text != "▢" || stop.CallbackData != "controls stop -100123" || stop.Style != btnRed {
 		t.Fatalf("stop = %+v", stop)
 	}
 	for _, row := range markup.InlineKeyboard {
@@ -92,8 +88,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"type":"photo"`, "Mágica", "Calcinha Preta", "1:42 / 4:30",
-		"Pedido por Gabriel", "Resenha dos Amigos 2.0", "Mulher Casada",
-		"controls playnow -100123 7", "controls del -100123 8", "●", "━",
+		"Pedido por Gabriel", "▰", "▱",
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("payload missing %q:\n%s", want, raw)
@@ -168,13 +163,14 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 	snap.Queue[0].WebpageURL = "https://www.youtube.com/watch?v=xyz"
 	msg, _ := richPlayerMessage(snap, true)
 	raw, _ := json.Marshal(msg)
-	for _, bad := range []string{"▰", "▱", "Player Rich (teste)", "faixa(s)", `"type":"footer"`} {
+	for _, bad := range []string{"Player Rich (teste)", "faixa(s)", `"type":"footer"`} {
 		if strings.Contains(string(raw), bad) {
 			t.Fatalf("payload still contains %q:\n%s", bad, raw)
 		}
 	}
-	if !strings.Contains(string(raw), "0:00 / 4:30") {
-		t.Fatalf("elapsed at zero missing:\n%s", raw)
+	// Original bar at position 0: empty elapsed (classic formatDuration).
+	if !strings.Contains(string(raw), "  / 4:30") {
+		t.Fatalf("zero-progress original bar missing:\n%s", raw)
 	}
 	if strings.Contains(string(raw), "A seguir") || strings.Contains(string(raw), "Ver fila") {
 		t.Fatalf("queue header/collapsible still present:\n%s", raw)
@@ -189,32 +185,37 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 	}
 }
 
-func TestRichProgressBarAndClock(t *testing.T) {
-	if got := richProgressBar(0, 100*time.Second); !strings.HasPrefix(got, "●") {
-		t.Fatalf("0%% bar = %q", got)
+func TestProgressBarOriginal(t *testing.T) {
+	// 20 cells ▰ (filled) / ▱ (empty), with the boundary cell
+	// half-painted (◧) while the playhead is inside it.
+	if got, want := progressBar(0, 100*time.Second), strings.Repeat("▱", 20); got != want {
+		t.Fatalf("0%% bar = %q, want %q", got, want)
 	}
-	if got := richProgressBar(50*time.Second, 100*time.Second); !strings.Contains(got, "━") || !strings.Contains(got, "●") || !strings.Contains(got, "─") {
-		t.Fatalf("50%% bar = %q", got)
+	if got, want := progressBar(50*time.Second, 100*time.Second), strings.Repeat("▰", 10)+strings.Repeat("▱", 10); got != want {
+		t.Fatalf("50%% bar = %q, want %q", got, want)
 	}
-	if got := richProgressBar(100*time.Second, 100*time.Second); strings.Contains(got, "─") {
-		t.Fatalf("100%% bar = %q", got)
+	// 52.5%: 10 full + half-painted boundary + 9 empty.
+	if got, want := progressBar(105*time.Second, 200*time.Second), strings.Repeat("▰", 10)+"◧"+strings.Repeat("▱", 9); got != want {
+		t.Fatalf("half-cell bar = %q, want %q", got, want)
 	}
-	if got := richProgressBar(time.Second, 0); got != "" {
+	if got, want := progressBar(100*time.Second, 100*time.Second), strings.Repeat("▰", 20); got != want {
+		t.Fatalf("100%% bar = %q, want %q", got, want)
+	}
+	if got := progressBar(time.Second, 0); got != "" {
 		t.Fatalf("unknown duration bar = %q", got)
-	}
-	if richClock(0) != "0:00" || richClock(-time.Second) != "0:00" || richClock(158*time.Second) != "2:38" {
-		t.Fatal("richClock wrong")
 	}
 }
 
 func TestRichCoverURLUpgrade(t *testing.T) {
 	cases := map[[2]string]string{
-		{"https://i.ytimg.com/vi/abc/mqdefault.jpg", ""}:   "https://i.ytimg.com/vi/abc/hqdefault.jpg",
-		{"https://i.ytimg.com/vi/abc/hqdefault.jpg", ""}:   "https://i.ytimg.com/vi/abc/hqdefault.jpg",
-		{"https://example.com/cover.png", ""}:              "https://example.com/cover.png",
-		{"", "https://www.youtube.com/watch?v=abc123&t=4"}: "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
-		{"", "https://youtu.be/xyz"}:                       "https://i.ytimg.com/vi/xyz/hqdefault.jpg",
-		{"", "https://example.com/track"}:                  "",
+		{"https://i.ytimg.com/vi/abc/mqdefault.jpg", ""}:       "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"https://i.ytimg.com/vi/abc/mqdefault.jpg?sqp=x", ""}: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"http://i.ytimg.com/vi/abc/mqdefault.jpg", ""}:        "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"https://i.ytimg.com/vi/abc/hqdefault.jpg", ""}:       "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		{"https://example.com/cover.png", ""}:                  "https://example.com/cover.png",
+		{"", "https://www.youtube.com/watch?v=abc123&t=4"}:     "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+		{"", "https://youtu.be/xyz"}:                           "https://i.ytimg.com/vi/xyz/hqdefault.jpg",
+		{"", "https://example.com/track"}:                      "",
 	}
 	for in, want := range cases {
 		if got := richCoverURL(in[0], in[1]); got != want {
@@ -224,33 +225,31 @@ func TestRichCoverURLUpgrade(t *testing.T) {
 }
 
 func TestRichPlayerV4Layout(t *testing.T) {
-	msg, _ := richPlayerMessage(richSnap(), true)
+	msg, markup := richPlayerMessage(richSnap(), true)
 	for _, ty := range blockTypes(msg) {
-		if ty == "divider" || ty == "table" || ty == "details" {
-			t.Fatalf("v4 blocks still contain %s: %v", ty, blockTypes(msg))
+		if ty == "divider" || ty == "table" {
+			t.Fatalf("main player blocks contain %s: %v", ty, blockTypes(msg))
 		}
 	}
 	raw, _ := json.Marshal(msg)
 	s := string(raw)
-	for _, bad := range []string{"Fonte", "A seguir", "Ver fila", "📃"} {
+	for _, bad := range []string{"Fonte", "A seguir"} {
 		if strings.Contains(s, bad) {
-			t.Fatalf("payload still contains %q:\n%s", bad, s)
+			t.Fatalf("main payload still contains %q:\n%s", bad, s)
 		}
 	}
-	// Requester under the progress bar, queue tracks right below it.
+	// Requester under the progress bar, queue tracks below it
+	// (inside the native details block).
 	if strings.Index(s, "1:42 / 4:30") > strings.Index(s, "Pedido por Gabriel") ||
 		strings.Index(s, "Pedido por Gabriel") > strings.Index(s, "Resenha dos Amigos 2.0") {
 		t.Fatalf("order bar -> pedido -> fila broken:\n%s", s)
 	}
-	// Icon-only queue buttons, colors kept.
-	for _, want := range []string{`"▷"`, `"🗑"`, `"style":"success"`, `"style":"danger"`} {
-		if !strings.Contains(s, want) {
-			t.Fatalf("payload missing %q:\n%s", want, s)
-		}
-	}
-	for _, bad := range []string{"▷ Tocar", "🗑 Remover"} {
-		if strings.Contains(s, bad) {
-			t.Fatalf("queue button still labeled %q:\n%s", bad, s)
+	// Controls markup: single toggle slot (II red while playing),
+	// replay/skip blue, stop red.
+	mraw, _ := json.Marshal(markup)
+	for _, want := range []string{`"II"`, `"⥁"`, `"‣‣I"`, `"▢"`, `"style":"primary"`, `"style":"danger"`} {
+		if !strings.Contains(string(mraw), want) {
+			t.Fatalf("markup missing %q:\n%s", want, mraw)
 		}
 	}
 }
@@ -408,11 +407,13 @@ func TestRichRealtimeEditErrorUnregisters(t *testing.T) {
 	if f.panels() != 0 {
 		t.Fatal("registry not cleared after edit error")
 	}
-	// Further notifies are no-ops (no spam).
+	// Further notifies are no-ops (no spam). The failing update
+	// itself costs 2 edits: the photo attempt plus the coverless
+	// degrade retry, which also fails here.
 	f.svc.richNotify(snap, true)
 	time.Sleep(50 * time.Millisecond)
-	if _, edited, _ := f.counts(); len(edited) != 1 {
-		t.Fatalf("edits after unregister: %v", edited)
+	if _, edited, _ := f.counts(); len(edited) != 2 {
+		t.Fatalf("edits after unregister: %v, want 2 (photo retry degraded, then unregistered)", edited)
 	}
 }
 
@@ -460,5 +461,470 @@ func TestRichRealtimeCoalescesLatestWins(t *testing.T) {
 	}
 	if !strings.Contains(titles[1], "Última") || strings.Contains(titles[1], "Intermediária") {
 		t.Fatalf("coalesced edit is not the latest:\n%s", titles[1])
+	}
+}
+
+func TestRichQueueSectionRetracted(t *testing.T) {
+	snap := richSnap()
+	// Inline in the player message: native details block preceded
+	// by the 📃 toggle button. Closed by default (no is_open);
+	// the toggle flips the server-side state the payload carries.
+	msg, _ := richPlayerMessageState(snap, true, false)
+	if !strings.Contains(strings.Join(blockTypes(msg), ","), "details") {
+		t.Fatalf("queue is not a native details block in the player: %v", blockTypes(msg))
+	}
+	raw, _ := json.Marshal(msg)
+	if !strings.Contains(string(raw), "📃 Fila: 2 faixas") {
+		t.Fatalf("details summary missing:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "📃 Ver fila") || !strings.Contains(string(raw), "controls queue -100123") {
+		t.Fatalf("queue toggle button missing:\n%s", raw)
+	}
+	if !strings.Contains(string(raw), "controls playnow -100123 7") || !strings.Contains(string(raw), "controls del -100123 8") {
+		t.Fatalf("queue list buttons missing inside details:\n%s", raw)
+	}
+	if strings.Contains(string(raw), `"is_open":true`) {
+		t.Fatalf("queue must start retracted:\n%s", raw)
+	}
+	msg, _ = richPlayerMessageState(snap, true, true)
+	raw, _ = json.Marshal(msg)
+	if !strings.Contains(string(raw), `"is_open":true`) || !strings.Contains(string(raw), "📃 Recolher") {
+		t.Fatalf("open state payload broken:\n%s", raw)
+	}
+}
+
+func TestRichNotifyAutoCreatesWithRetryBackoff(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	fail := true
+	var firstMsg *gotgbot.InputRichMessage
+	var lastEdit string
+	done := make(chan struct{}, 16)
+	svc := &Service{logger: slog.Default(), richPanels: map[int64]*richPanel{}}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		attempts++
+		if firstMsg == nil {
+			m := msg
+			firstMsg = &m
+		}
+		if fail {
+			return 0, errors.New("rich messages are not supported")
+		}
+		return 77, nil
+	}
+	svc.richEditor = func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+		raw, _ := json.Marshal(msg)
+		mu.Lock()
+		lastEdit = string(raw)
+		mu.Unlock()
+		done <- struct{}{}
+		return nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {}
+
+	snap := richSnap()
+	snap.CurrentThumbURL = ""
+	snap.CurrentWebpageURL = ""
+	svc.richNotify(snap, true)
+	mu.Lock()
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want 1 (auto-create on first playback event)", attempts)
+	}
+	mu.Unlock()
+	if svc.hasRichPanel(snap.ChatID) {
+		t.Fatal("panel registered despite failed send")
+	}
+	// Backoff: an immediate retry must not hammer the API.
+	svc.richNotify(snap, true)
+	mu.Lock()
+	if attempts != 1 {
+		t.Fatalf("attempts during backoff = %d, want still 1", attempts)
+	}
+	mu.Unlock()
+	// After the backoff window, creation is retried and succeeds.
+	svc.richMu.Lock()
+	svc.richRetryAt[snap.ChatID] = time.Now().Add(-time.Second)
+	svc.richMu.Unlock()
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+	svc.richNotify(snap, true)
+	mu.Lock()
+	if attempts != 2 {
+		t.Fatalf("attempts after backoff = %d, want 2", attempts)
+	}
+	mu.Unlock()
+	if !svc.hasRichPanel(snap.ChatID) {
+		t.Fatal("rich panel not created after retry succeeded")
+	}
+	if firstMsg != nil && !strings.Contains(strings.Join(blockTypes(*firstMsg), ","), "details") {
+		t.Fatalf("auto-created panel queue is not a native details block: %v", blockTypes(*firstMsg))
+	}
+	// Next event edits the main player (paused), queue inline.
+	snap.Paused = true
+	svc.richNotify(snap, true)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for edit")
+	}
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(lastEdit, "Resenha dos Amigos 2.0") {
+		t.Fatalf("edit missing queue track:\n%s", lastEdit)
+	}
+}
+
+func TestRichEditBadCoverDegradesAndStaysCoverless(t *testing.T) {
+	var mu sync.Mutex
+	var photos []bool
+	done := make(chan struct{}, 16)
+	svc := &Service{logger: slog.Default(), richPanels: map[int64]*richPanel{}}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		return 42, nil
+	}
+	svc.richEditor = func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+		has := richHasPhoto(msg)
+		mu.Lock()
+		photos = append(photos, has)
+		mu.Unlock()
+		done <- struct{}{}
+		if has {
+			return errors.New("Bad Request: failed to get HTTP URL content")
+		}
+		return nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {}
+
+	snap := richSnap()
+	if err := svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for rich edit")
+		}
+	}
+	snap.Paused = true
+	svc.richNotify(snap, true)
+	wait() // photo edit: rejected
+	wait() // coverless retry: accepted
+	time.Sleep(20 * time.Millisecond)
+	if svc.richPanelsLen() != 1 {
+		t.Fatal("panel unregistered after cover rejection; it must degrade instead")
+	}
+	mu.Lock()
+	if len(photos) != 2 || !photos[0] || photos[1] {
+		t.Fatalf("edit photos = %v, want [photo coverless]", photos)
+	}
+	mu.Unlock()
+
+	// Same track, new event: the rejected cover must not come back.
+	snap2 := richSnap()
+	snap2.CurrentTitle = "Outra Faixa"
+	snap2.Current.Title = "Outra Faixa"
+	svc.richNotify(snap2, true)
+	wait()
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(photos) != 3 || photos[2] {
+		t.Fatalf("edit photos after degrade = %v, want third edit coverless", photos)
+	}
+}
+
+// richPanelsLen is a small test helper (locked registry size).
+func (s *Service) richPanelsLen() int {
+	s.richMu.Lock()
+	defer s.richMu.Unlock()
+	return len(s.richPanels)
+}
+
+func TestRenderSuppressedWhileRichLive(t *testing.T) {
+	// Stale classic state: view stuck on "queue" from an earlier
+	// /queue — this used to bypass the rich guard and render the
+	// classic panel alongside the rich player.
+	svc := &Service{
+		logger:     slog.Default(),
+		panels:     map[int64]*panelState{-100123: {view: "queue", messageID: 55, sig: "x"}},
+		richPanels: map[int64]*richPanel{-100123: {messageID: 99}},
+	}
+	// bot is nil: any non-suppressed render would panic trying to
+	// send/edit, so returning cleanly proves suppression.
+	svc.render(richSnap(), true)
+	if got := svc.panels[-100123].messageID; got != 55 {
+		t.Fatalf("classic panel touched while rich live: messageID=%d, want untouched 55", got)
+	}
+
+	// Creation in flight (no panel registered yet) also suppresses.
+	svc2 := &Service{
+		logger:       slog.Default(),
+		panels:       map[int64]*panelState{},
+		richPanels:   map[int64]*richPanel{},
+		richCreating: map[int64]bool{-100123: true},
+	}
+	svc2.render(richSnap(), true)
+}
+
+func TestSendRichPlayerDeletesClassicPanel(t *testing.T) {
+	var mu sync.Mutex
+	svc := &Service{
+		logger:     slog.Default(),
+		panels:     map[int64]*panelState{-100123: {view: "queue", messageID: 55, sig: "x", hasPhoto: true}},
+		richPanels: map[int64]*richPanel{},
+	}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return 99, nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {}
+	if err := svc.sendRichPlayer(richSnap()); err != nil {
+		t.Fatal(err)
+	}
+	p := svc.panels[-100123]
+	if p == nil || p.messageID != 0 || p.sig != "" || p.view != "player" {
+		t.Fatalf("classic panel state after rich takeover = %+v, want cleared", p)
+	}
+	if !svc.hasRichPanel(-100123) {
+		t.Fatal("rich panel not registered")
+	}
+}
+
+func TestStoppedSuppressesAllRendersUntilPlay(t *testing.T) {
+	var mu sync.Mutex
+	sends := 0
+	svc := &Service{
+		logger:     slog.Default(),
+		panels:     map[int64]*panelState{-100123: {messageID: 55, sig: "x"}},
+		richPanels: map[int64]*richPanel{},
+	}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		sends++
+		return 99, nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {}
+
+	// Stopped: worker/ticker/callback renders and rich notifies are
+	// all silent — no sends, no edits, no auto-create (bot is nil,
+	// so any attempt to actually send would panic).
+	svc.markStopped(-100123)
+	svc.richNotify(richSnap(), true)
+	svc.render(richSnap(), true)
+	svc.OnSnapshot(richSnap())
+	mu.Lock()
+	if sends != 0 {
+		t.Fatalf("rich sends while stopped = %d, want 0", sends)
+	}
+	mu.Unlock()
+	if got := svc.panels[-100123].messageID; got != 55 {
+		t.Fatalf("classic panel touched while stopped: messageID=%d, want 55", got)
+	}
+
+	// Next /play lifts the suppression: rich auto-creates again.
+	svc.clearStopped(-100123)
+	svc.richNotify(richSnap(), true)
+	mu.Lock()
+	defer mu.Unlock()
+	if sends != 1 {
+		t.Fatalf("rich sends after clearStopped = %d, want 1", sends)
+	}
+}
+
+func TestNoActiveVoiceChatSnapshotNoPlayerAndNoticeOnce(t *testing.T) {
+	var mu sync.Mutex
+	sends := 0
+	deletedRich := 0
+	svc := &Service{
+		logger:     slog.Default(),
+		panels:     map[int64]*panelState{-100123: {messageID: 55, sig: "x"}},
+		richPanels: map[int64]*richPanel{-100123: {messageID: 99}},
+	}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		sends++
+		return 100, nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		deletedRich++
+	}
+
+	snap := richSnap()
+	snap.State = player.StateIdle
+	snap.Current = nil
+	snap.LastError = "no active voice chat in this group (an admin must start one first)"
+	snap.Queue = nil
+
+	// First failure event: existing panels torn down, no rich
+	// auto-create, notice claimed once (bot is nil in tests, so no
+	// actual send happens — the claim is the observable part).
+	svc.OnSnapshot(snap)
+	if svc.hasRichPanel(-100123) {
+		t.Fatal("rich panel still live after no-call failure")
+	}
+	mu.Lock()
+	if sends != 0 || deletedRich != 1 {
+		t.Fatalf("sends=%d deletedRich=%d, want 0/1", sends, deletedRich)
+	}
+	mu.Unlock()
+	if got := svc.panels[-100123].messageID; got != 0 {
+		t.Fatalf("classic panel not cleared: messageID=%d", got)
+	}
+	if svc.notifyJoinErrorOnce(snap) {
+		t.Fatal("second no-call notice for same episode should be deduped")
+	}
+	// Render/richNotify are silent for this snapshot (bot nil would
+	// panic on any send attempt).
+	svc.render(snap, true)
+	svc.richNotify(snap, true)
+	mu.Lock()
+	if sends != 0 {
+		t.Fatalf("rich sends for no-call snapshot = %d, want 0", sends)
+	}
+	mu.Unlock()
+	// A fresh attempt (e.g. /resume) re-arms the notice.
+	svc.clearJoinErrorEpisode(-100123)
+	if !svc.notifyJoinErrorOnce(snap) {
+		t.Fatal("notice not re-armed after clearJoinErrorEpisode")
+	}
+}
+
+func TestRichAutoCreateWaitsForPlaying(t *testing.T) {
+	var mu sync.Mutex
+	sends := 0
+	svc := &Service{logger: slog.Default(), richPanels: map[int64]*richPanel{}}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		sends++
+		return 55, nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {}
+
+	// Preparing: title/cover are known but the join has not been
+	// verified yet — no player may be sent.
+	snap := richSnap()
+	snap.State = player.StatePreparing
+	snap.Current = nil
+	svc.richNotify(snap, true)
+	mu.Lock()
+	if sends != 0 {
+		t.Fatalf("rich sends while Preparing = %d, want 0", sends)
+	}
+	mu.Unlock()
+	if svc.hasRichPanel(snap.ChatID) {
+		t.Fatal("rich panel created before playback started")
+	}
+
+	// Playing (join succeeded): now the player appears.
+	snap.State = player.StatePlaying
+	snap.Current = &player.PreparedTrack{Title: "Mágica", Duration: 270 * time.Second, RequestedByName: "Gabriel"}
+	svc.richNotify(snap, true)
+	mu.Lock()
+	defer mu.Unlock()
+	if sends != 1 {
+		t.Fatalf("rich sends at Playing = %d, want 1", sends)
+	}
+}
+
+func TestRichQueueTogglePersistsAcrossProgressEdits(t *testing.T) {
+	var mu sync.Mutex
+	var sentMsgs []gotgbot.InputRichMessage
+	var editedRaws []string
+	var deletedIDs []int64
+	done := make(chan struct{}, 16)
+	svc := &Service{logger: slog.Default(), richPanels: map[int64]*richPanel{}}
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		sentMsgs = append(sentMsgs, msg)
+		return int64(100 + len(sentMsgs)), nil
+	}
+	svc.richEditor = func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+		raw, _ := json.Marshal(msg)
+		mu.Lock()
+		editedRaws = append(editedRaws, string(raw))
+		mu.Unlock()
+		done <- struct{}{}
+		return nil
+	}
+	svc.richDeleter = func(chatID, messageID int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		deletedIDs = append(deletedIDs, messageID)
+	}
+	waitEdit := func() string {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for rich edit")
+		}
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		return editedRaws[len(editedRaws)-1]
+	}
+
+	snap := richSnap()
+	svc.richNotify(snap, true) // auto-create: ONE message (player incl. queue)
+	mu.Lock()
+	if len(sentMsgs) != 1 {
+		t.Fatalf("sent messages = %d, want 1 (queue inline in the player)", len(sentMsgs))
+	}
+	mu.Unlock()
+
+	// Toggle open via the server-side button state; the next edit
+	// carries is_open:true...
+	svc.toggleRichQueue(snap.ChatID)
+	snap.Paused = true
+	svc.richNotify(snap, true)
+	if raw := waitEdit(); !strings.Contains(raw, `"is_open":true`) || !strings.Contains(raw, "📃 Recolher") {
+		t.Fatalf("toggle-open edit missing is_open/Recolher:\n%s", raw)
+	}
+	// ...and a later progress-only edit keeps it open (persisted).
+	snap2 := snap
+	snap2.Position += 30 * time.Second
+	svc.richNotify(snap2, true)
+	if raw := waitEdit(); !strings.Contains(raw, `"is_open":true`) {
+		t.Fatalf("progress edit retracted the queue:\n%s", raw)
+	}
+	// Toggle closed again: payload drops is_open.
+	svc.toggleRichQueue(snap.ChatID)
+	snap3 := snap2
+	snap3.Paused = false
+	snap3.Position += 30 * time.Second
+	svc.richNotify(snap3, true)
+	if raw := waitEdit(); strings.Contains(raw, `"is_open":true`) || !strings.Contains(raw, "📃 Ver fila") {
+		t.Fatalf("toggle-closed edit should be retracted:\n%s", raw)
+	}
+	// Clearing removes the single player message.
+	svc.clearRichPanel(snap.ChatID)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deletedIDs) != 1 {
+		t.Fatalf("deleted = %v, want the single player message", deletedIDs)
+	}
+}
+
+func TestRichPlayerShowsIdleLastError(t *testing.T) {
+	snap := richSnap()
+	snap.State = player.StateIdle
+	snap.LastError = "preview exploded"
+	msg, _ := richPlayerMessage(snap, true)
+	raw, _ := json.Marshal(msg)
+	if !strings.Contains(string(raw), "⚠️ preview exploded") {
+		t.Fatalf("idle LastError not surfaced in rich player:\n%s", raw)
 	}
 }

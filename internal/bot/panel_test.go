@@ -229,10 +229,10 @@ func TestParseRetryAfterAndMessageGone(t *testing.T) {
 }
 
 func TestQueueNoticeText(t *testing.T) {
-	if got := queueNoticeText("Marlboro Rojo", 1, 1); got != "🎵 “Marlboro Rojo” foi adicionada à fila (posição 1)" {
+	if got := queueNoticeText("Marlboro Rojo", 1); got != "🎵 “Marlboro Rojo” foi adicionada à fila" {
 		t.Errorf("single notice = %q", got)
 	}
-	if got := queueNoticeText("Song A", 3, 10); got != "🎵 “Song A” foi adicionada à fila (+9 músicas)" {
+	if got := queueNoticeText("Song A", 10); got != "🎵 “Song A” foi adicionada à fila (+9 músicas)" {
 		t.Errorf("playlist notice = %q", got)
 	}
 }

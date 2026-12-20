@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 		t.Fatalf("first block = %v, want photo cover first", types)
 	}
 	joined := strings.Join(types, ",")
-	for _, want := range []string{"heading", "divider", "details"} {
+	for _, want := range []string{"heading", "divider", "table", "details"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("blocks %v missing %s", types, want)
 		}
@@ -74,7 +75,7 @@ func TestRichPlayerMessagePlaying(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"type":"photo"`, "Mágica", "Calcinha Preta", "1:42 / 4:30",
-		"Pedido por Gabriel", "Fonte: ", "YouTube", "A seguir · 2 faixas",
+		"Pedido por Gabriel", "A seguir", "2 faixas",
 		"controls playnow -100123 7", "controls del -100123 8", "●", "━",
 	} {
 		if !strings.Contains(string(raw), want) {
@@ -114,12 +115,12 @@ func TestRichPlayerMessageNothingPlaying(t *testing.T) {
 func TestSendRichPlayerRetriesWithoutCover(t *testing.T) {
 	var calls []gotgbot.InputRichMessage
 	svc := &Service{logger: slog.Default()}
-	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
 		calls = append(calls, msg)
 		if richHasPhoto(msg) {
-			return errors.New("Bad Request: failed to get HTTP URL content")
+			return 0, errors.New("Bad Request: failed to get HTTP URL content")
 		}
-		return nil
+		return 42, nil
 	}
 	if err := svc.sendRichPlayer(richSnap()); err != nil {
 		t.Fatal(err)
@@ -131,8 +132,8 @@ func TestSendRichPlayerRetriesWithoutCover(t *testing.T) {
 
 func TestSendRichPlayerErrorSurfaces(t *testing.T) {
 	svc := &Service{logger: slog.Default()}
-	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
-		return errors.New("Bad Request: rich messages are not supported")
+	svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		return 0, errors.New("Bad Request: rich messages are not supported")
 	}
 	snap := richSnap()
 	snap.CurrentThumbURL = ""
@@ -158,13 +159,13 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 	if !strings.Contains(string(raw), "0:00 / 4:30") {
 		t.Fatalf("elapsed at zero missing:\n%s", raw)
 	}
-	if !strings.Contains(string(raw), "A seguir · 1 faixa") {
+	if !strings.Contains(string(raw), `"1 faixa"`) {
 		t.Fatalf("singular queue summary missing:\n%s", raw)
 	}
-	// Queue title truncated, and neither heading nor queue title is a
-	// link: the only URL in the payload is the discreet source link.
-	if strings.Count(string(raw), "youtube.com") != 1 {
-		t.Fatalf("expected exactly one (source) link:\n%s", raw)
+	// Queue title truncated, and no links at all in the payload
+	// (v3 removed the source label/link).
+	if strings.Contains(string(raw), "youtube.com") || strings.Contains(string(raw), "Fonte") {
+		t.Fatalf("payload still carries source/link:\n%s", raw)
 	}
 	if strings.Contains(string(raw), "AS MELHORES") {
 		t.Fatalf("queue title not truncated:\n%s", raw)
@@ -202,5 +203,233 @@ func TestRichCoverURLUpgrade(t *testing.T) {
 		if got := richCoverURL(in[0], in[1]); got != want {
 			t.Fatalf("richCoverURL(%q,%q) = %q, want %q", in[0], in[1], got, want)
 		}
+	}
+}
+
+func TestRichPlayerV3Layout(t *testing.T) {
+	msg, _ := richPlayerMessage(richSnap(), true)
+	types := blockTypes(msg)
+	// Divider above the progress bar, and another before the queue.
+	dividers := 0
+	for _, ty := range types {
+		if ty == "divider" {
+			dividers++
+		}
+	}
+	if dividers != 2 {
+		t.Fatalf("dividers = %d in %v, want 2 (above bar + before queue)", dividers, types)
+	}
+	raw, _ := json.Marshal(msg)
+	s := string(raw)
+	if strings.Contains(s, "Fonte") {
+		t.Fatalf("source label still present:\n%s", s)
+	}
+	// Requester under the progress bar.
+	if strings.Index(s, "1:42 / 4:30") > strings.Index(s, "Pedido por Gabriel") {
+		t.Fatalf("requester not under progress bar:\n%s", s)
+	}
+	// Queue header table: "A seguir" left, count right.
+	if !strings.Contains(s, `"align":"left"`) || !strings.Contains(s, `"align":"right"`) ||
+		!strings.Contains(s, `"2 faixas"`) {
+		t.Fatalf("queue header table missing:\n%s", s)
+	}
+	// Icon-only queue buttons, colors kept.
+	for _, want := range []string{`"▷"`, `"🗑"`, `"style":"success"`, `"style":"danger"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("payload missing %q:\n%s", want, s)
+		}
+	}
+	for _, bad := range []string{"▷ Tocar", "🗑 Remover"} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("queue button still labeled %q:\n%s", bad, s)
+		}
+	}
+}
+
+// richFake wires a Service with fake rich send/edit/delete and
+// records every call.
+type richFake struct {
+	mu      sync.Mutex
+	svc     *Service
+	sent    []int64
+	edited  []int64
+	deleted []int64
+	editErr error
+	nextID  int64
+	done    chan struct{}
+}
+
+func newRichFake() *richFake {
+	f := &richFake{nextID: 100, done: make(chan struct{}, 64)}
+	f.svc = &Service{logger: slog.Default(), richPanels: map[int64]*richPanel{}}
+	f.svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.nextID++
+		f.sent = append(f.sent, f.nextID)
+		return f.nextID, nil
+	}
+	f.svc.richEditor = func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+		f.mu.Lock()
+		f.edited = append(f.edited, messageID)
+		err := f.editErr
+		f.mu.Unlock()
+		f.done <- struct{}{}
+		return err
+	}
+	f.svc.richDeleter = func(chatID, messageID int64) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.deleted = append(f.deleted, messageID)
+	}
+	return f
+}
+
+func (f *richFake) counts() (sent, edited, deleted []int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int64(nil), f.sent...),
+		append([]int64(nil), f.edited...),
+		append([]int64(nil), f.deleted...)
+}
+
+func (f *richFake) panels() int {
+	f.svc.richMu.Lock()
+	defer f.svc.richMu.Unlock()
+	return len(f.svc.richPanels)
+}
+
+func (f *richFake) waitEdit(t *testing.T) {
+	t.Helper()
+	select {
+	case <-f.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for rich edit")
+	}
+	// Let the drain goroutine settle its bookkeeping.
+	time.Sleep(20 * time.Millisecond)
+}
+
+func TestRichRealtimeRegisterReplaceAndEdit(t *testing.T) {
+	f := newRichFake()
+	snap := richSnap()
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	sent, _, _ := f.counts()
+	first := sent[0]
+	// Second /richplayer replaces and deletes the first message.
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	sent, _, deleted := f.counts()
+	if len(deleted) != 1 || deleted[0] != first {
+		t.Fatalf("deleted = %v, want [%d]", deleted, first)
+	}
+	// Urgent event (pause) edits the live message immediately.
+	snap.Paused = true
+	f.svc.richNotify(snap, true)
+	f.waitEdit(t)
+	_, edited, _ := f.counts()
+	if len(edited) != 1 || edited[0] != sent[1] {
+		t.Fatalf("edited = %v, want [%d]", edited, sent[1])
+	}
+	// Same state again: signature dedupe, no new edit.
+	f.svc.richNotify(snap, true)
+	time.Sleep(50 * time.Millisecond)
+	if _, edited, _ := f.counts(); len(edited) != 1 {
+		t.Fatalf("duplicate edit happened: %v", edited)
+	}
+}
+
+func TestRichRealtimeStopAndIdleDelete(t *testing.T) {
+	f := newRichFake()
+	snap := richSnap()
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.clearRichPanel(snap.ChatID)
+	sent, _, deleted := f.counts()
+	if len(deleted) != 1 || deleted[0] != sent[0] {
+		t.Fatalf("stop deleted = %v", deleted)
+	}
+	if f.panels() != 0 {
+		t.Fatal("registry not cleared on stop")
+	}
+	// Natural end (idle, empty queue) also deletes.
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	f.svc.richNotify(player.Snapshot{ChatID: snap.ChatID, State: player.StateIdle}, true)
+	if _, _, deleted := f.counts(); f.panels() != 0 || len(deleted) != 2 {
+		t.Fatalf("idle: panels=%d deleted=%v", f.panels(), deleted)
+	}
+}
+
+func TestRichRealtimeEditErrorUnregisters(t *testing.T) {
+	f := newRichFake()
+	f.editErr = errors.New("Bad Request: message to edit not found")
+	snap := richSnap()
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	snap.Paused = true
+	f.svc.richNotify(snap, true)
+	f.waitEdit(t)
+	if f.panels() != 0 {
+		t.Fatal("registry not cleared after edit error")
+	}
+	// Further notifies are no-ops (no spam).
+	f.svc.richNotify(snap, true)
+	time.Sleep(50 * time.Millisecond)
+	if _, edited, _ := f.counts(); len(edited) != 1 {
+		t.Fatalf("edits after unregister: %v", edited)
+	}
+}
+
+func TestRichRealtimeCoalescesLatestWins(t *testing.T) {
+	f := newRichFake()
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var titles []string
+	f.svc.richEditor = func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error {
+		raw, _ := json.Marshal(msg)
+		mu.Lock()
+		titles = append(titles, string(raw))
+		first := len(titles) == 1
+		mu.Unlock()
+		f.done <- struct{}{}
+		if first {
+			<-release // hold the first edit open
+		}
+		return nil
+	}
+	snap := richSnap()
+	if err := f.svc.sendRichPlayer(snap); err != nil {
+		t.Fatal(err)
+	}
+	// First update starts editing and blocks; two more arrive and
+	// must coalesce into a single follow-up edit with the latest.
+	snap.Paused = true
+	f.svc.richNotify(snap, true)
+	f.waitEdit(t)
+	snap2 := richSnap()
+	snap2.CurrentTitle = "Intermediária"
+	snap2.Current.Title = "Intermediária"
+	f.svc.richNotify(snap2, true)
+	snap3 := richSnap()
+	snap3.CurrentTitle = "Última"
+	snap3.Current.Title = "Última"
+	f.svc.richNotify(snap3, true)
+	close(release)
+	f.waitEdit(t)
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(titles) != 2 {
+		t.Fatalf("edits = %d, want 2 (blocked + coalesced)", len(titles))
+	}
+	if !strings.Contains(titles[1], "Última") || strings.Contains(titles[1], "Intermediária") {
+		t.Fatalf("coalesced edit is not the latest:\n%s", titles[1])
 	}
 }

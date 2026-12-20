@@ -58,7 +58,7 @@ O `.env.example` é o template — copie para `.env` e preencha. Valores no ambi
 | `/pause`, `/resume` | membros | Pausa/continua; `/resume` também religa o worker após falha de join |
 | `/stop` | membros | Para, limpa a fila e sai da call |
 | `/seek <segundos>` | membros | Salta ±segundos (negativo volta) |
-| `/richplayer` | membros | Teste: snapshot do player em Rich Message (`sendRichMessage`, blocos tipados via gotgbot) com capa/título/progresso/fila em `details` e controles `controls …` no `reply_markup`; se a capa for recusada, repete sem foto; erro vira mensagem no chat + WARN. Não substitui o painel nem entra no ticker |
+| `/richplayer` | membros | Teste: player em Rich Message (`sendRichMessage`, blocos tipados via gotgbot) com capa/título/progresso/fila em `details` e controles `controls …` no `reply_markup`, editado em tempo real (`editMessageText` + `rich_message`, coalescido, assinatura anti-edição-igual, progresso a cada ~5s, stop apaga); se a capa for recusada, repete sem foto; erro vira mensagem no chat + WARN. Não substitui o painel |
 | `/start`, `/help` | todos | Ajuda |
 
 Botões do painel (só ícones, utilizáveis por qualquer membro; callbacks `controls <ação> <chatID> [id]`):
@@ -73,7 +73,7 @@ Cores (`style` do Bot API): controles verdes (`success`) tocando, play/pause ver
 Comportamentos de UX importantes:
 
 - O painel com thumb **só aparece quando a música começa a tocar** (`🎵 Tocando agora` foi removido — o caption começa no título clicável para a fonte).
-- Pedido com algo já tocando **não cria player novo**: o status vira `🎵 “<nome>” foi adicionada à fila (posição N)` (playlist: `(+N músicas)`) e fica visível; só o `/play` é apagado (se o bot tiver permissão).
+- Pedido com algo já tocando **não cria player novo**: o status vira `🎵 “<nome>” foi adicionada à fila` (playlist: `(+N músicas)`) e fica visível; só o `/play` é apagado (se o bot tiver permissão).
 - O painel é **reutilizado** entre sessões do worker — só é recriado se o Telegram disser que a mensagem sumiu. Progresso atualiza a cada ~5s, respeitando flood control (`retry after`).
 
 ## 4. Fluxo de áudio (WebRTC)

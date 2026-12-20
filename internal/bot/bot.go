@@ -56,8 +56,14 @@ type Service struct {
 	ffmpegPath string
 	httpClient *http.Client
 
-	// richSender overrides the sendRichMessage call in tests.
-	richSender func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error
+	// richSender/richEditor/richDeleter override the rich message
+	// calls in tests.
+	richSender  func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error)
+	richEditor  func(chatID, messageID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) error
+	richDeleter func(chatID, messageID int64)
+
+	richMu     sync.Mutex
+	richPanels map[int64]*richPanel
 
 	mu       sync.Mutex
 	panels   map[int64]*panelState
@@ -82,6 +88,7 @@ func New(b *gotgbot.Bot, players *player.Manager, logger *slog.Logger, cacheDir,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		panels:     make(map[int64]*panelState),
 		pending:    make(map[int64][]pendingMsgs),
+		richPanels: make(map[int64]*richPanel),
 	}
 	go svc.progressTicker()
 	return svc
@@ -113,6 +120,7 @@ func (s *Service) OnSnapshot(snap player.Snapshot) {
 		return
 	}
 	s.render(snap, false)
+	s.richNotify(snap, true)
 }
 
 // ---------- helpers ----------
@@ -219,11 +227,20 @@ func (s *Service) progressTicker() {
 			continue
 		}
 		s.mu.Lock()
+		seen := make(map[int64]bool, len(s.panels))
 		chatIDs := make([]int64, 0, len(s.panels))
 		for id := range s.panels {
+			seen[id] = true
 			chatIDs = append(chatIDs, id)
 		}
 		s.mu.Unlock()
+		s.richMu.Lock()
+		for id := range s.richPanels {
+			if !seen[id] {
+				chatIDs = append(chatIDs, id)
+			}
+		}
+		s.richMu.Unlock()
 		for _, id := range chatIDs {
 			snap, ok := s.players.Snapshot(player.ChatRef{ID: id})
 			if !ok {
@@ -231,6 +248,7 @@ func (s *Service) progressTicker() {
 			}
 			if snap.State == player.StatePlaying || snap.State == player.StatePaused {
 				s.render(snap, false)
+				s.richNotify(snap, false)
 			}
 		}
 	}
@@ -304,7 +322,7 @@ func (s *Service) handleStart(b *gotgbot.Bot, ctx *ext.Context) error {
 		"Use /play <nome ou URL> num supergrupo com voice chat ativo.\n"+
 		"Depois use os botões do painel para pausar, pular, voltar/avançar e ver a fila.\n\n"+
 		"Comandos: /play /queue /now /skip /pause /resume /stop /seek <segundos>\n"+
-		"Teste: /richplayer manda o player em Rich Message (snapshot).")
+		"Teste: /richplayer manda o player em Rich Message, atualizando em tempo real.")
 }
 
 func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -327,7 +345,7 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	// in the starts-now case below. Registering it before Enqueue would
 	// let the Enqueue notify render delete the status before we can
 	// turn it into a queue notice.
-	snap, pos, added, err := s.players.Enqueue(context.Background(), ref, query, name, userID)
+	snap, _, added, err := s.players.Enqueue(context.Background(), ref, query, name, userID)
 	if err != nil {
 		if status != nil {
 			s.editStatus(ref.ID, status.MessageId, "❌ Não consegui preparar essa música:\n"+err.Error())
@@ -350,9 +368,9 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 		// panel renders) and delete only the /play command message.
 		// The existing panel is merely edited (queue count) by render.
 		if status != nil {
-			s.editStatus(ref.ID, status.MessageId, queueNoticeText(firstTitle, pos, added))
+			s.editStatus(ref.ID, status.MessageId, queueNoticeText(firstTitle, added))
 		} else {
-			_ = s.reply(ctx, queueNoticeText(firstTitle, pos, added))
+			_ = s.reply(ctx, queueNoticeText(firstTitle, added))
 		}
 		if ctx.EffectiveMessage != nil {
 			if _, derr := s.bot.DeleteMessage(ref.ID, ctx.EffectiveMessage.MessageId, nil); derr != nil {
@@ -374,11 +392,11 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	return s.reply(ctx, fmt.Sprintf("🎵 Na fila: %s", firstTitle))
 }
 
-func queueNoticeText(title string, pos, added int) string {
+func queueNoticeText(title string, added int) string {
 	if added > 1 {
 		return fmt.Sprintf("🎵 “%s” foi adicionada à fila (+%d músicas)", title, added-1)
 	}
-	return fmt.Sprintf("🎵 “%s” foi adicionada à fila (posição %d)", title, pos)
+	return fmt.Sprintf("🎵 “%s” foi adicionada à fila", title)
 }
 
 func (s *Service) handleQueue(b *gotgbot.Bot, ctx *ext.Context) error {
@@ -616,6 +634,7 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 // Deleting is best-effort: without delete permission the panel stays, but
 // its tracked messageID is cleared so renders stop resurrecting it.
 func (s *Service) clearPanel(chatID int64) {
+	s.clearRichPanel(chatID)
 	s.mu.Lock()
 	p := s.panels[chatID]
 	var messageID int64

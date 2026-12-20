@@ -38,16 +38,16 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 
 | Comando | Quem pode | O que faz |
 |---|---|---|
-| `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`), links Spotify/Apple Music/SoundCloud/etc. (via FallenAPI) e playlists/álbuns (expande até 25 faixas). Status Searching/Converting durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
+| `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`), links Spotify/Apple Music/SoundCloud/etc. (via FallenAPI) e playlists/álbuns (expande até 25 faixas). Status Buscando/Preparando durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
 | `/queue` / `/fila` | Membros | Abre o painel na visão de fila |
 | `/now` / `/agora` | Membros | Reabre/atualiza o painel da faixa atual |
-| `/skip` | Membros | Pula a faixa atual |
+| `/skip` | Membros | Pula a faixa atual (fila vazia: avisa e a atual continua tocando; com loop, reinicia a atual) |
 | `/pause` / `/resume` | Membros | Pausa/continua (retoma fila parada) |
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
 | `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 5 controles); o painel clássico é só fallback se a criação do rich falhar |
 
-Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; o botão `📃 Ver fila`/`📃 Recolher` grava o estado no servidor para ele persistir entre as edições de progresso — tocar no resumo também expande na hora, como espiada), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; sem botão duplicado — o estado aberto/fechado fica no servidor para persistir entre as edições de progresso (`/queue` força abrir; tocar no resumo expande na hora, como espiada)), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 
 ## Pré-requisitos
 

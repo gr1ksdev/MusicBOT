@@ -186,19 +186,19 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 }
 
 func TestProgressBarOriginal(t *testing.T) {
-	// 20 cells ▰ (filled) / ▱ (empty), with the boundary cell
+	// 15 cells ▰ (filled) / ▱ (empty), with the boundary cell
 	// half-painted (◧) while the playhead is inside it.
-	if got, want := progressBar(0, 100*time.Second), strings.Repeat("▱", 20); got != want {
+	if got, want := progressBar(0, 100*time.Second), strings.Repeat("▱", 15); got != want {
 		t.Fatalf("0%% bar = %q, want %q", got, want)
 	}
-	if got, want := progressBar(50*time.Second, 100*time.Second), strings.Repeat("▰", 10)+strings.Repeat("▱", 10); got != want {
+	if got, want := progressBar(50*time.Second, 100*time.Second), strings.Repeat("▰", 7)+"◧"+strings.Repeat("▱", 7); got != want {
 		t.Fatalf("50%% bar = %q, want %q", got, want)
 	}
-	// 52.5%: 10 full + half-painted boundary + 9 empty.
-	if got, want := progressBar(105*time.Second, 200*time.Second), strings.Repeat("▰", 10)+"◧"+strings.Repeat("▱", 9); got != want {
+	// 35%: 5 full + half-painted boundary + 9 empty.
+	if got, want := progressBar(70*time.Second, 200*time.Second), strings.Repeat("▰", 5)+"◧"+strings.Repeat("▱", 9); got != want {
 		t.Fatalf("half-cell bar = %q, want %q", got, want)
 	}
-	if got, want := progressBar(100*time.Second, 100*time.Second), strings.Repeat("▰", 20); got != want {
+	if got, want := progressBar(100*time.Second, 100*time.Second), strings.Repeat("▰", 15); got != want {
 		t.Fatalf("100%% bar = %q, want %q", got, want)
 	}
 	if got := progressBar(time.Second, 0); got != "" {
@@ -466,9 +466,9 @@ func TestRichRealtimeCoalescesLatestWins(t *testing.T) {
 
 func TestRichQueueSectionRetracted(t *testing.T) {
 	snap := richSnap()
-	// Inline in the player message: native details block preceded
-	// by the 📃 toggle button. Closed by default (no is_open);
-	// the toggle flips the server-side state the payload carries.
+	// Inline in the player message: native details block only,
+	// no duplicate inline toggle button. Closed by default
+	// (no is_open); /queue flips the server-side state.
 	msg, _ := richPlayerMessageState(snap, true, false)
 	if !strings.Contains(strings.Join(blockTypes(msg), ","), "details") {
 		t.Fatalf("queue is not a native details block in the player: %v", blockTypes(msg))
@@ -477,8 +477,8 @@ func TestRichQueueSectionRetracted(t *testing.T) {
 	if !strings.Contains(string(raw), "📃 Fila: 2 faixas") {
 		t.Fatalf("details summary missing:\n%s", raw)
 	}
-	if !strings.Contains(string(raw), "📃 Ver fila") || !strings.Contains(string(raw), "controls queue -100123") {
-		t.Fatalf("queue toggle button missing:\n%s", raw)
+	if strings.Contains(string(raw), "Ver fila") || strings.Contains(string(raw), "Recolher") || strings.Contains(string(raw), "controls queue") {
+		t.Fatalf("duplicate inline queue toggle still present:\n%s", raw)
 	}
 	if !strings.Contains(string(raw), "controls playnow -100123 7") || !strings.Contains(string(raw), "controls del -100123 8") {
 		t.Fatalf("queue list buttons missing inside details:\n%s", raw)
@@ -488,7 +488,7 @@ func TestRichQueueSectionRetracted(t *testing.T) {
 	}
 	msg, _ = richPlayerMessageState(snap, true, true)
 	raw, _ = json.Marshal(msg)
-	if !strings.Contains(string(raw), `"is_open":true`) || !strings.Contains(string(raw), "📃 Recolher") {
+	if !strings.Contains(string(raw), `"is_open":true`) || strings.Contains(string(raw), "Recolher") {
 		t.Fatalf("open state payload broken:\n%s", raw)
 	}
 }
@@ -890,8 +890,8 @@ func TestRichQueueTogglePersistsAcrossProgressEdits(t *testing.T) {
 	svc.toggleRichQueue(snap.ChatID)
 	snap.Paused = true
 	svc.richNotify(snap, true)
-	if raw := waitEdit(); !strings.Contains(raw, `"is_open":true`) || !strings.Contains(raw, "📃 Recolher") {
-		t.Fatalf("toggle-open edit missing is_open/Recolher:\n%s", raw)
+	if raw := waitEdit(); !strings.Contains(raw, `"is_open":true`) || strings.Contains(raw, "Recolher") {
+		t.Fatalf("toggle-open edit missing is_open or carries duplicate toggle:\n%s", raw)
 	}
 	// ...and a later progress-only edit keeps it open (persisted).
 	snap2 := snap
@@ -906,8 +906,8 @@ func TestRichQueueTogglePersistsAcrossProgressEdits(t *testing.T) {
 	snap3.Paused = false
 	snap3.Position += 30 * time.Second
 	svc.richNotify(snap3, true)
-	if raw := waitEdit(); strings.Contains(raw, `"is_open":true`) || !strings.Contains(raw, "📃 Ver fila") {
-		t.Fatalf("toggle-closed edit should be retracted:\n%s", raw)
+	if raw := waitEdit(); strings.Contains(raw, `"is_open":true`) || strings.Contains(raw, "Ver fila") {
+		t.Fatalf("toggle-closed edit should be retracted without duplicate toggle:\n%s", raw)
 	}
 	// Clearing removes the single player message.
 	svc.clearRichPanel(snap.ChatID)

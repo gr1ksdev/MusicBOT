@@ -638,6 +638,17 @@ func (m *Manager) Skip(ref ChatRef) (Snapshot, bool) {
 		p.notify(snap)
 		return snap, true
 	}
+	if p.currentEntry != nil && len(p.queue) == 0 && !p.loop {
+		// Nothing queued behind the current track: skipping would
+		// end playback and leave an empty player. Keep the current
+		// track (and its paused state) untouched and report
+		// ok=false; the snapshot still carries the current track
+		// so the caller can say the queue is empty. With loop on,
+		// skip falls through and restarts the current track.
+		p.mu.Unlock()
+		m.logger.Info("skip ignored, queue empty", "chat_id", ref.ID)
+		return p.Snapshot(), false
+	}
 	p.skipReq = true
 	// Skipping explicitly means "play the next one": clear any paused
 	// state so the next track starts audibly instead of in silence.
@@ -1182,7 +1193,9 @@ func (p *ChatPlayer) run() {
 			if oc == outcomeSkipped {
 				p.paused = false
 			}
-			repeat := p.loop && oc == outcomeEnded
+			// Loop repeats on natural end, and on skip when the
+			// queue behind is empty (skip = restart current).
+			repeat := p.loop && (oc == outcomeEnded || (oc == outcomeSkipped && len(p.queue) == 0))
 			p.current = nil
 			p.currentEntry = nil
 			p.state = StatePreparing

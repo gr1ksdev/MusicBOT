@@ -39,7 +39,7 @@ type panelState struct {
 }
 
 // pendingMsgs tracks the /play command message and the bot's
-// Searching/Converting status message so they can be deleted once the
+// Buscando/Preparando status message so they can be deleted once the
 // player panel appears (playing), leaving only the panel in chat.
 type pendingMsgs struct {
 	statusID  int64
@@ -206,7 +206,7 @@ func (s *Service) OnSnapshot(snap player.Snapshot) {
 	}
 	if isNoActiveVoiceChatSnapshot(snap) {
 		// No call open: tear down any player, clean up the /play
-		// command + Searching status, and say so in a plain message
+		// command + status de busca, and say so in a plain message
 		// (once per episode) instead of opening a player for a
 		// track that cannot play.
 		s.clearPanel(snap.ChatID)
@@ -280,7 +280,7 @@ func (s *Service) replyMsg(ctx *ext.Context, text string) (*gotgbot.Message, err
 }
 
 // editStatus edits a previously sent status message in place (used for the
-// Searching -> Converting -> queued staged feedback in /play).
+// Buscando -> Preparando -> queued staged feedback in /play).
 func (s *Service) editStatus(chatID, messageID int64, text string) {
 	if messageID == 0 {
 		return
@@ -378,7 +378,7 @@ func (s *Service) progressTicker() {
 	}
 }
 
-// deletePending deletes the tracked /play command and Searching/Converting
+// deletePending deletes the tracked /play command and Buscando/Preparando
 // status messages. Requires the bot to be a group admin with delete
 // permission; failures are ignored (messages simply stay).
 func (s *Service) deletePending(chatID int64) {
@@ -460,10 +460,10 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 	name, userID := requesterName(ctx)
 
-	// Staged feedback (like other music bots): Searching -> Converting ->
+	// Staged feedback (like other music bots): Buscando -> Preparando ->
 	// queued. The download/convert/join stages happen right after this in
 	// the playback worker, mirrored by the panel's "Preparando..." state.
-	status, _ := s.replyMsg(ctx, "🔍 Searching...\n⌥⥂ Converting High Quality.... ! Wait 0.5 sec")
+	status, _ := s.replyMsg(ctx, "🔍 Buscando...\n⏳ Preparando a música em alta qualidade...")
 
 	// NOTE: pending deletion tracking is registered only after Enqueue
 	// in the starts-now case below. Registering it before Enqueue would
@@ -510,7 +510,7 @@ func (s *Service) handlePlay(b *gotgbot.Bot, ctx *ext.Context) error {
 	}
 
 	if status != nil {
-		// Starts now: leave the Searching/Converting status standing
+		// Starts now: leave the Buscando/Preparando status standing
 		// during preparation; render() deletes it (and the /play
 		// command) when the panel first appears already playing.
 		if ctx.EffectiveMessage != nil {
@@ -582,8 +582,11 @@ func (s *Service) handleSkip(b *gotgbot.Bot, ctx *ext.Context) error {
 	if !isSuper {
 		return s.reply(ctx, "Use /skip num supergrupo. 🎧")
 	}
-	_, ok := s.players.Skip(ref)
+	snap, ok := s.players.Skip(ref)
 	if !ok {
+		if snap.CurrentTitle != "" && len(snap.Queue) == 0 {
+			return s.reply(ctx, "Não tem música na fila — a atual continua tocando. 🎵")
+		}
 		return s.reply(ctx, "Nada para pular.")
 	}
 	return s.reply(ctx, "⏭ Pulando...")
@@ -736,8 +739,13 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 			answer("▶ Continuando")
 		}
 	case "skip":
-		if _, ok := s.players.Skip(ref); !ok {
-			answer("Nada para pular.")
+		snap, ok := s.players.Skip(ref)
+		if !ok {
+			if snap.CurrentTitle != "" && len(snap.Queue) == 0 {
+				answer("Sem música na fila — a atual continua 🎵")
+			} else {
+				answer("Nada para pular.")
+			}
 			return nil
 		}
 		answer("⏭ Pulando")
@@ -906,7 +914,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 	hasThumb := thumbURL != ""
 	if shouldSuppressPanel(snap, pMessageID != 0, force) {
 		// First panel waits until playback actually starts; the
-		// Searching/Converting status covers the preparation phase.
+		// Buscando/Preparando status covers the preparation phase.
 		return
 	}
 	if !pNextAllowed.IsZero() && time.Now().Before(pNextAllowed) {
@@ -1187,10 +1195,10 @@ func progressBar(pos, total time.Duration) string {
 	if total <= 0 {
 		return ""
 	}
-	// 20 cells for finer granularity; the boundary cell is drawn
+	// 15 cells; the boundary cell is drawn
 	// half-painted (◧) while the playhead is inside it, so progress
 	// moves in half-cell steps instead of jumping whole squares.
-	const cells = 20
+	const cells = 15
 	if pos < 0 {
 		pos = 0
 	}

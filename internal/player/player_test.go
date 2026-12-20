@@ -433,3 +433,40 @@ func TestSeekRestartsProducerAtOffset(t *testing.T) {
 		t.Fatalf("seek offset = %v, want ~300ms", second.offset)
 	}
 }
+
+func TestSkipWithEmptyQueueKeepsCurrent(t *testing.T) {
+	m, voice, _ := newTestManager(400)
+	defer m.Shutdown()
+	ctx := context.Background()
+
+	if _, _, _, err := m.Enqueue(ctx, testRef, "onlySong", "@alice", 1); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "onlySong playing", func() bool { return voice.musicCount("onlySong#") >= 3 })
+
+	// Empty queue: skip is a no-op — current track keeps playing.
+	snap, ok := m.Skip(testRef)
+	if ok {
+		t.Fatal("Skip with empty queue returned ok=true")
+	}
+	if snap.CurrentTitle != "onlySong" || len(snap.Queue) != 0 {
+		t.Fatalf("snapshot after empty skip: current=%q queue=%d", snap.CurrentTitle, len(snap.Queue))
+	}
+	before := voice.musicCount("onlySong#")
+	waitFor(t, "onlySong still playing after empty skip", func() bool {
+		return voice.musicCount("onlySong#") > before+2
+	})
+	snap, _ = m.Snapshot(testRef)
+	if snap.CurrentTitle != "onlySong" || snap.State != StatePlaying {
+		t.Fatalf("current changed after empty skip: current=%q state=%s", snap.CurrentTitle, snap.State)
+	}
+
+	// With a queued track, skip works normally again.
+	if _, _, _, err := m.Enqueue(ctx, testRef, "nextSong", "@alice", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.Skip(testRef); !ok {
+		t.Fatal("Skip with queued track returned ok=false")
+	}
+	waitFor(t, "nextSong playing after skip", func() bool { return voice.musicCount("nextSong#") >= 2 })
+}

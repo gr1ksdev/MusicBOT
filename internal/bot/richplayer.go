@@ -111,7 +111,7 @@ func (s *Service) sendRichPlayer(snap player.Snapshot) error {
 	}
 	s.richMu.Unlock()
 	// Playback is really starting: clean up the /play command and
-	// the Searching/Converting status (the classic render does the
+	// the Buscando/Preparando status (the classic render does the
 	// same via deletePending; the rich path owns it when it is main).
 	s.deletePending(snap.ChatID)
 	return nil
@@ -179,7 +179,7 @@ func (s *Service) toggleRichQueue(chatID int64) {
 // succeeded, so the player is verified to have a call before it is
 // ever sent. (Preparing snapshots have title/cover already, but
 // the join result is not known yet — creating then produced the
-// create-then-delete flash on join failure. The Searching status
+// create-then-delete flash on join failure. The status de busca
 // covers the preparation phase instead.)
 func richShouldAutoCreate(snap player.Snapshot) bool {
 	return snap.State == player.StatePlaying || snap.State == player.StatePaused
@@ -243,7 +243,7 @@ func (s *Service) richNotify(snap player.Snapshot, urgent bool) {
 		s.richMu.Unlock()
 		if snap.State == player.StatePlaying || snap.State == player.StatePaused {
 			// Playback really started (join verified): clean any
-			// pending /play command + Searching status. Idempotent
+			// pending /play command + status de busca. Idempotent
 			// (list is cleared on first call), so repeats are cheap.
 			s.deletePending(snap.ChatID)
 		}
@@ -579,7 +579,7 @@ func richPlayerMessageState(snap player.Snapshot, withCover bool, queueOpen bool
 		if pos > snap.Current.Duration {
 			pos = snap.Current.Duration
 		}
-		// Original player's bar: 20 cells ▰/▱ (half-painted ◧ at
+		// Original player's bar: 15 cells ▰/▱ (half-painted ◧ at
 		// the playhead) and pos / total via
 		// the classic formatDuration (elapsed is empty at 0, e.g.
 		// "▱▱▱▱▱▱▱▱▱▱  / 2:38").
@@ -628,32 +628,20 @@ func richPlayerMessageState(snap player.Snapshot, withCover bool, queueOpen bool
 // summarized in one line pointing at /fila.
 const richQueueLimit = 5
 
-// richQueueSection renders the queue inside the player message: a
-// 📃 toggle button (server-side state, so it persists across the
-// frequent progress edits — native summary taps never reach the
-// bot and clients honor IsOpen from each resent payload) plus the
-// native collapsible details block whose content is the track
-// list. Tapping the summary also expands/collapses instantly in
-// the client (a peek until the next edit).
+// richQueueSection renders the queue inside the player message as
+// the native collapsible details block only (summary "📃 Fila: N
+// faixas") — no extra inline toggle button duplicating it. The
+// open state stays server-side (IsOpen resent on every progress
+// edit; /queue forces it open); tapping the summary expands or
+// collapses instantly in the client as a peek until the next edit.
 func richQueueSection(snap player.Snapshot, queueOpen bool) []gotgbot.InputRichBlock {
-	label := "📃 Ver fila"
-	if queueOpen {
-		label = "📃 Recolher"
-	}
-	toggle := gotgbot.InputRichBlockButtons{Buttons: []gotgbot.RichMessageButton{
-		{
-			Text:         richText(label),
-			Style:        btnBlue,
-			CallbackData: fmt.Sprintf("controls queue %d", snap.ChatID),
-		},
-	}}
 	summary := fmt.Sprintf("📃 Fila: %d %s", len(snap.Queue), richFaixas(len(snap.Queue)))
 	details := gotgbot.InputRichBlockDetails{
 		Summary: gotgbot.RichTextBold{Text: richText(summary)},
 		Blocks:  richQueueBlocks(snap),
 		IsOpen:  queueOpen,
 	}
-	return []gotgbot.InputRichBlock{toggle, details}
+	return []gotgbot.InputRichBlock{details}
 }
 
 // richQueueBlocks renders the queue inline: each track is a list

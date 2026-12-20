@@ -10,8 +10,10 @@
 // player.FilePublisher (the same seam the RTMP backend uses): Publish
 // receives the prepared cache file and feeds NTgCalls external PCM
 // frames (s16le, 48 kHz stereo, 20 ms chunks paced in real time) from
-// an ffmpeg pipe. Pause/resume map to the native NTgCalls controls;
-// skip/stop/seek restart or stop the pipe, exactly like RTMP.
+// an ffmpeg pipe, with the Opus encoder bitrate set explicitly
+// (ntgAudioBitrate — the lib default is the 32 kbps voice rate).
+// Pause/resume map to the native NTgCalls controls; skip/stop/seek
+// restart or stop the pipe, exactly like RTMP.
 //
 // Without the build tag this file still compiles; only the native
 // engine constructor is stubbed (ntgcalls_stub.go) and selecting
@@ -29,6 +31,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,8 +85,10 @@ type ntgEngine interface {
 	// JSON for phone.joinGroupCall params.
 	CreateCall(chatID int64) (string, error)
 	// SetExternalSource declares the microphone as external PCM frames
-	// at the given sample rate / channel count.
-	SetExternalSource(chatID int64, sampleRate uint32, channels uint8) error
+	// at the given sample rate / channel count, with the Opus encoder
+	// bitrate in bps (the v4 lib honors it; older libs capped at
+	// 32 kbps with no knob).
+	SetExternalSource(chatID int64, sampleRate uint32, channels uint8, bitrate uint32) error
 	// Connect hands the joinGroupCall response params to the engine.
 	Connect(chatID int64, params string) error
 	SendFrame(chatID int64, pcm []byte) error
@@ -213,7 +218,7 @@ func (s *ntgSession) Join(ctx context.Context, ref player.ChatRef) error {
 		return err
 	}
 
-	if err := s.engine.SetExternalSource(ref.ID, ntgSampleRate, ntgChannels); err != nil {
+	if err := s.engine.SetExternalSource(ref.ID, ntgSampleRate, ntgChannels, ntgAudioBitrate); err != nil {
 		return fail("set_stream_sources", fmt.Errorf("ntgcalls set stream sources: %w", err))
 	}
 
@@ -325,6 +330,10 @@ func (s *ntgSession) PublishEnabled() bool { return true }
 const (
 	ntgSampleRate = 48000
 	ntgChannels   = 2
+	// Opus encoder bitrate for the external PCM source. Matches the
+	// gotd path's 192k transcode; without it NTgCalls encodes at the
+	// 32 kbps voice default (measured in a real call, audibly worse).
+	ntgAudioBitrate = 192000
 	// 20 ms of s16le stereo at 48 kHz.
 	ntgFrameBytes = ntgSampleRate / 50 * ntgChannels * 2
 	ntgFrameDur   = 20 * time.Millisecond
@@ -406,7 +415,8 @@ func (s *ntgSession) Publish(ctx context.Context, ref player.ChatRef, prepared *
 	if paused {
 		_ = s.engine.Pause(ref.ID)
 	}
-	s.logger.Info("ntgcalls publishing started", "chat_id", ref.ID, "title", prepared.Title, "paused", paused)
+	s.logger.Info("ntgcalls publishing started", "chat_id", ref.ID, "title", prepared.Title, "paused", paused,
+		"route", "external-pcm", "bitrate_bps", ntgAudioBitrate)
 
 	frame := make([]byte, ntgFrameBytes)
 	ticker := time.NewTicker(ntgFrameDur)
@@ -532,4 +542,45 @@ func parseJoinSSRC(payload string) int {
 		return 0
 	}
 	return p.SSRC
+}
+
+// Native lib log levels (ntg_log_level in the C header).
+const (
+	ntgLogDebug   = 1
+	ntgLogInfo    = 2
+	ntgLogWarning = 4
+	ntgLogError   = 8
+)
+
+// ntgHarmlessLibLogs are WARN/ERROR lines the native lib emits on
+// every healthy join (no sound device in a bot, STUN skipped because
+// Telegram's transport params carry the servers). They are not
+// failures; by default they are suppressed so a real WARN stands
+// out. With NTGCALLS_DEBUG they appear at debug level.
+var ntgHarmlessLibLogs = []string{
+	"Unable to set playout device",
+	"Failed to initialize recording",
+	"No STUN server configured",
+}
+
+// ntgLibLogLevel decides how a native lib log line is surfaced.
+// Default: only real WARN/ERROR. The lib's INFO/DEBUG firehose
+// (network lists every 2s, ICE candidates, TLS steps) and the known
+// harmless lines only appear with NTGCALLS_DEBUG=1.
+func ntgLibLogLevel(level int, msg string, debug bool) (slog.Level, bool) {
+	for _, harmless := range ntgHarmlessLibLogs {
+		if strings.Contains(msg, harmless) {
+			return slog.LevelDebug, debug
+		}
+	}
+	switch level {
+	case ntgLogError:
+		return slog.LevelError, true
+	case ntgLogWarning:
+		return slog.LevelWarn, true
+	case ntgLogInfo:
+		return slog.LevelInfo, debug
+	default:
+		return slog.LevelDebug, debug
+	}
 }

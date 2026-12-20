@@ -82,11 +82,15 @@ type fakeNTGEngine struct {
 	paused   int
 	resumed  int
 	stopped  int
+	bitrate  uint32
 	cb       func(chatID int64, state ntgConnectionState)
 }
 
 func (f *fakeNTGEngine) CreateCall(int64) (string, error) { return `{"ssrc":1}`, nil }
-func (f *fakeNTGEngine) SetExternalSource(int64, uint32, uint8) error {
+func (f *fakeNTGEngine) SetExternalSource(_ int64, _ uint32, _ uint8, bitrate uint32) error {
+	f.mu.Lock()
+	f.bitrate = bitrate
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeNTGEngine) Connect(int64, string) error { return nil }
@@ -243,5 +247,29 @@ func TestNTGPublishRequiresJoined(t *testing.T) {
 		&player.PreparedTrack{}, newFakeCtl())
 	if err == nil {
 		t.Fatal("Publish without join must error")
+	}
+}
+
+func TestNTGLibLogLevel(t *testing.T) {
+	cases := []struct {
+		level int
+		msg   string
+		debug bool
+		emit  bool
+	}{
+		{ntgLogInfo, "Count of networks: 5", false, false},
+		{ntgLogInfo, "Count of networks: 5", true, true},
+		{ntgLogDebug, "whatever", false, false},
+		{ntgLogWarning, "AllocationSequence: No STUN server configured, skipping.", false, false},
+		{ntgLogWarning, "AllocationSequence: No STUN server configured, skipping.", true, true},
+		{ntgLogError, "Unable to set playout device.", false, false},
+		{ntgLogWarning, "Failed to initialize recording", false, false},
+		{ntgLogWarning, "real warning", false, true},
+		{ntgLogError, "real error", false, true},
+	}
+	for _, c := range cases {
+		if _, emit := ntgLibLogLevel(c.level, c.msg, c.debug); emit != c.emit {
+			t.Errorf("level=%d msg=%q debug=%v: emit=%v, want %v", c.level, c.msg, c.debug, emit, c.emit)
+		}
 	}
 }

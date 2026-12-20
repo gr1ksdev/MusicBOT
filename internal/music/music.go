@@ -503,8 +503,12 @@ func (s *Service) typeTubeCacheCandidates(src *player.QueueEntry) []cacheCandida
 	return out
 }
 
-// cachedPrepared returns a PreparedTrack when path holds a valid cached
-// file; corrupt entries are removed so the download path re-fetches.
+// cachedPrepared returns a PreparedTrack when path holds a cached
+// file. A probe hiccup (ffprobe error, or a container whose header
+// carries no duration — Telegram-served WebM does this) must not
+// delete a good cache file and force a re-download: fall back to the
+// duration estimate, and when even that is missing keep the file and
+// log why the cache was skipped instead of silently re-fetching.
 func (s *Service) cachedPrepared(ctx context.Context, src *player.QueueEntry, path, source, mime string) (*player.PreparedTrack, bool) {
 	st, err := os.Stat(path)
 	if err != nil || st.Size() <= 0 {
@@ -512,12 +516,16 @@ func (s *Service) cachedPrepared(ctx context.Context, src *player.QueueEntry, pa
 	}
 	probe, perr := stream.ProbeFile(ctx, s.ffprobePath, path)
 	if perr == nil && probe.Duration > 0 {
+		s.logger.Info("track cache hit", "title", src.Title, "provider", source, "file", path)
 		return preparedFrom(src, path, probe.Duration, source, mime), true
 	}
-	if errors.Is(perr, stream.ErrProbeUnavailable) && src.DurationEstimate > 0 {
+	if src.DurationEstimate > 0 {
+		s.logger.Info("track cache hit (duração estimada; probe sem duração)",
+			"title", src.Title, "provider", source, "file", path, "probe_error", perr)
 		return preparedFrom(src, path, src.DurationEstimate, source, mime), true
 	}
-	_ = os.Remove(path)
+	s.logger.Warn("cache ignorado: probe sem duração e sem estimativa (arquivo mantido)",
+		"title", src.Title, "file", path, "probe_error", perr)
 	return nil, false
 }
 

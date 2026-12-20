@@ -32,7 +32,7 @@ func TestNTGEngineSmoke(t *testing.T) {
 	if parseJoinSSRC(payload) == 0 {
 		t.Fatalf("join payload without ssrc: %s", payload)
 	}
-	if err := eng.SetExternalSource(-1001234567890, ntgSampleRate, ntgChannels); err != nil {
+	if err := eng.SetExternalSource(-1001234567890, ntgSampleRate, ntgChannels, ntgAudioBitrate); err != nil {
 		t.Fatal(err)
 	}
 	if err := eng.Stop(-1001234567890); err != nil {

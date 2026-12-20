@@ -128,8 +128,12 @@ sinalização MTProto continuam no gotd. Pause/resume/skip/stop/seek,
 join em paralelo e prefetch funcionam igual.
 
 Pré-requisitos: Go, gcc e `unzip`/`curl`/`sha256sum`. A lib é baixada de
-versão **fixada** (v2.2.5, shared, com checksum conferido) para
-`third_party/ntgcalls/` — nunca vai pro Git:
+versão **fixada** (v4.0.0-rc02, shared, com checksum conferido) para
+`third_party/ntgcalls/` — nunca vai pro Git. A v4 é RC, mas é a única
+linha com controle de bitrate do encoder Opus: nas estáveis
+(v2.2.5/v3.0.7) o áudio crava em 32 kbps (qualidade de voz, bem pior que
+o caminho gotd), sem nenhum botão no header pra mudar. Com a v4 o bot
+pede 192 kbps explicitamente, igual ao `OPUS_BITRATE` do motor gotd.
 
 ```bash
 ./scripts/fetch-ntgcalls.sh
@@ -146,8 +150,11 @@ No Docker: `docker build --build-arg WITH_NTGCALLS=1 .` e rode com
 
 O log mostra a duração do join em partes (`joined voice chat (ntgcalls)`
 com `join_duration`, `join_rpc_duration`, `connect_duration`) pra comparar
-com o motor gotd no mesmo grupo/música em cache. Falha final de join
-continua WARN no log + erro no painel.
+com o motor gotd no mesmo grupo/música em cache, e o
+`ntgcalls publishing started` traz `bitrate_bps=192000`. Falha final de
+join continua WARN no log + erro no painel. O log interno da lib é
+filtrado por padrão (só WARN/ERROR reais; os avisos inofensivos de todo
+join são suprimidos) — `NTGCALLS_DEBUG=1` libera tudo pra diagnóstico.
 
 Limitações: Linux amd64/arm64 (glibc); a lib é LGPL-3.0 e entra como link
 dinâmico (`.so`); o teto de qualidade de "participante comum" da call

@@ -6,10 +6,10 @@
 # Nunca commitar third_party/ (já está no .gitignore).
 set -eu
 
-NTGCALLS_VERSION="v2.2.5"
+NTGCALLS_VERSION="v4.0.0-rc02"
 # sha256 dos zips shared oficiais do release (conferidos na API do GitHub).
-SHA256_X86_64="35ab2eff25e6d64e79b3fc537bca970ad4d9a63f4d7ab893fb0bba7f3c1e3987"
-SHA256_ARM64="b36df40889b894c520bd6d7f176507090353b6c07d57cffbab9345476a93dae1"
+SHA256_X86_64="0f9e2173b631edc1208a4cdc05120b7b0b5870844fb27327770e7fc1214819f4"
+SHA256_ARM64="8c8f2aac583935595b35372995fafcd9b31c7e8a12af5f73f6406519a94edb92"
 
 cd "$(dirname "$0")/.."
 DEST="third_party/ntgcalls"

@@ -18,7 +18,7 @@ Combinações válidas:
 - `MODE=webhook` + `ASSISTANT_MODE=gotd` → produção com push de updates e VC interativa.
 - `ASSISTANT_MODE=rtmp` → publica via chave de transmissão (vídeo+AAC); todo mundo só ouve. Exige assistente admin com permissão de gerenciar chamadas.
 - `ASSISTANT_MODE=dryrun` → fila/download/painel funcionam, nenhum áudio real sai (sem credenciais do assistente).
-- `ASSISTANT_MODE=gotd` + `VOICE_ENGINE=ntgcalls` → mesma VC interativa, mas quem negocia/transmite é a lib nativa NTgCalls (join rápido onde o ICE do pion demora); conta/sessão/sinalização continuam gotd. Build: `./scripts/fetch-ntgcalls.sh` (lib v2.2.5 fixada, checksum) + `CGO_ENABLED=1 go run -tags ntgcalls ./cmd/bot`; Docker: `--build-arg WITH_NTGCALLS=1`. Sem a tag, `VOICE_ENGINE=ntgcalls` falha na subida (sem fallback silencioso). Voltar: `VOICE_ENGINE=gotd`.
+- `ASSISTANT_MODE=gotd` + `VOICE_ENGINE=ntgcalls` → mesma VC interativa, mas quem negocia/transmite é a lib nativa NTgCalls (join rápido onde o ICE do pion demora); conta/sessão/sinalização continuam gotd. Build: `./scripts/fetch-ntgcalls.sh` (lib v4.0.0-rc02 fixada, checksum; v4 é a única linha com bitrate do encoder Opus configurável — estáveis cravam 32 kbps) + `CGO_ENABLED=1 go run -tags ntgcalls ./cmd/bot`; Docker: `--build-arg WITH_NTGCALLS=1`. Sem a tag, `VOICE_ENGINE=ntgcalls` falha na subida (sem fallback silencioso). Voltar: `VOICE_ENGINE=gotd`. Bitrate Opus pedido: 192 kbps (log `bitrate_bps`). Log da lib filtrado (só WARN/ERROR reais); `NTGCALLS_DEBUG=1` libera INFO/DEBUG da lib.
 
 ## 2. Variáveis de ambiente
 

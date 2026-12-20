@@ -60,12 +60,14 @@ O `.env.example` é o template — copie para `.env` e preencha. Valores no ambi
 | `/seek <segundos>` | membros | Salta ±segundos (negativo volta) |
 | `/start`, `/help` | todos | Ajuda |
 
-Botões do painel (só ícones, utilizáveis por qualquer membro; callbacks `mb:<geração>:<ação>`):
+Botões do painel (só ícones, utilizáveis por qualquer membro; callbacks `controls <ação> <chatID> [id]`):
 
 ```text
-[⏪] [⏸/▶] [⏩] [⏭]     seek -30s · pausa/continua · seek +30s · pular
-[📃] [🔁]  [⏹]          fila · loop · parar
+[⏪] [II/▷] [⏩] [‣‣I]    seek -30s · pausa/retoma · seek +30s · pular
+[📃] [⥁]   [▢]          fila · loop (replay) · parar
 ```
+
+Cores (`style` do Bot API): controles verdes (`success`) tocando, play/pause vermelho (`danger`) quando pausado, parar sempre vermelho. Na fila, cada música vira uma linha de botões `[nº] [título→fonte] [▷ tocar agora] [🗑 excluir]` (até 10 linhas). O botão parar (e o `/stop`) **apagam a mensagem do painel** sem enviar outro player.
 
 Comportamentos de UX importantes:
 
@@ -139,7 +141,7 @@ Só na primeira vez (sem sessão salva): prompt do número (ou `TELEGRAM_ASSISTA
 - **Demora pra tocar:** join e download rodam em paralelo, então compare `joining voice chat`/`busca FallenAPI escolheu faixa` → `track prepared` e `joined voice chat` → `playback started`: o que terminar por último é o gargalo. Download lento = rede/CDN; join lento = ICE/rede (veja `join attempt retrying`); pós-join lento = produtor.
 - **Áudio “de lata”/falhado:** CPU disputada ou perda de pacotes no caminho até o SFU. Teste cabo vs Wi-Fi, outra rede/VPS e o modo RTMP como contraste.
 - **“voice chat already active in WebRTC mode” (RTMP):** encerre a VC atual e não abra outra — no RTMP quem cria a chamada é o bot.
-- **Botão sem resposta:** clique em painel antigo é ignorado (use `/now`); a permissão de apagar mensagens do bot só afeta a limpeza de comando/status.
+- **Botão sem resposta:** painéis antigos (callbacks `mb:`) não funcionam mais — use `/now` para abrir um painel novo (`controls …`); a permissão de apagar mensagens do bot só afeta a limpeza de comando/status e a remoção do painel ao parar.
 - **Quota FallenAPI (429):** busca/resolve/download caem automaticamente pra TypeTube (log `FallenAPI falhou... usando TypeTube (reserva)`); confira plano/quota no `@FallenApiBot` (`/mykey`). Play de texto = 2 requisições (busca + track). Chave recusada (401/403) não cai pra reserva — corrija `FALLEN_API_KEY`.
 - **Quota TypeTube (429):** plano gratuito = 750/dia e 20/min; veja `@TypeTubeBot`. Playlists resolvem as faixas sob demanda para não estourar de uma vez.
 - **Login travado:** rode no terminal interativo na primeira vez (código/senha são prompts).

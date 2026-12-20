@@ -46,7 +46,7 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
 
-Os botões do painel (só ícones) fazem o mesmo — pausar/continuar, ±30s, pular, fila, loop, parar — e qualquer membro do grupo pode usá-los. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+Os botões do painel (só ícones, callbacks `controls …`) fazem o mesmo — pausar/retomar (`II`/`▷`), ±30s, pular (`‣‣I`), fila, loop (`⥁`), parar (`▢`) — e qualquer membro do grupo pode usá-los; controles são verdes tocando (vermelho no play/pause quando pausado, e o parar é sempre vermelho). Na fila, cada música tem botões de tocar agora e excluir. O parar apaga o painel sem enviar outro player. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
 
 ## Pré-requisitos
 
@@ -192,7 +192,7 @@ Com `ASSISTANT_MODE=rtmp`, em vez de falar como participante via WebRTC, o bot
 ```text
 cmd/bot/main.go          wiring, -check, sinais, polling/webhook
 internal/config          .env/ambiente (MODE, APP_URL, PORT, modos do assistente)
-internal/bot             gotgbot: comandos, botões, painel com thumb, permissões, anti-flood
+internal/bot             gotgbot: comandos, botões, painel com thumb, anti-flood
 internal/player          fila por chat, estados, ritmo RTP, seek/pause/skip, keep-alive
 internal/music           provedores: FallenAPI principal (fallen.go + busca pontuada em search.go) + TypeTube reserva, cache por provedor
 internal/stream          ffprobe + ffmpeg → frames Opus (demuxer Ogg)

@@ -41,6 +41,9 @@ type VoiceSession interface {
 
 // QueueEntry is a resolved-but-not-yet-playing track.
 type QueueEntry struct {
+	// ID is a per-chat stable identifier assigned by Enqueue; queue
+	// buttons (play now / remove) address entries by it.
+	ID               int64
 	Input            string
 	Title            string
 	RequestedByName  string
@@ -409,6 +412,10 @@ func (m *Manager) Enqueue(ctx context.Context, ref ChatRef, input, requestedByNa
 	}
 	p.mu.Lock()
 	pos := len(p.queue) + 1
+	for _, e := range entries {
+		p.nextID++
+		e.ID = p.nextID
+	}
 	p.queue = append(p.queue, entries...)
 	p.lastErr = ""
 	start := !p.running
@@ -650,6 +657,68 @@ func (m *Manager) Stop(ref ChatRef) (Snapshot, bool) {
 	return snap, had
 }
 
+// RemoveQueued deletes the queued entry with the given ID (the currently
+// playing track is not in the queue). Reports whether it was found.
+func (m *Manager) RemoveQueued(ref ChatRef, id int64) (Snapshot, bool) {
+	p := m.getOrCreate(ref)
+	p.mu.Lock()
+	idx := -1
+	for i, e := range p.queue {
+		if e.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		p.mu.Unlock()
+		return p.Snapshot(), false
+	}
+	removed := p.queue[idx]
+	p.queue = append(p.queue[:idx], p.queue[idx+1:]...)
+	wasPrefetch := p.pfEntry == removed
+	p.mu.Unlock()
+	if wasPrefetch {
+		p.cancelPrefetch()
+	} else {
+		p.maybePrefetch()
+	}
+	snap := p.Snapshot()
+	p.notify(snap)
+	return snap, true
+}
+
+// PlayNowQueued moves the queued entry with the given ID to the front of
+// the queue and, when a worker is running, skips the current track so it
+// starts playing right away (unpausing, like Skip).
+func (m *Manager) PlayNowQueued(ref ChatRef, id int64) (Snapshot, bool) {
+	p := m.getOrCreate(ref)
+	p.mu.Lock()
+	idx := -1
+	for i, e := range p.queue {
+		if e.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		p.mu.Unlock()
+		return p.Snapshot(), false
+	}
+	entry := p.queue[idx]
+	p.queue = append(p.queue[:idx], p.queue[idx+1:]...)
+	p.queue = append([]*QueueEntry{entry}, p.queue...)
+	if p.running {
+		p.skipReq = true
+		p.paused = false
+	}
+	p.mu.Unlock()
+	p.signalWake()
+	p.maybePrefetch()
+	snap := p.Snapshot()
+	p.notify(snap)
+	return snap, true
+}
+
 func (m *Manager) Seek(ref ChatRef, delta time.Duration) bool {
 	p := m.getOrCreate(ref)
 	select {
@@ -667,6 +736,7 @@ type ChatPlayer struct {
 	ref     ChatRef
 
 	mu           sync.Mutex
+	nextID       int64
 	queue        []*QueueEntry
 	currentEntry *QueueEntry
 	current      *PreparedTrack

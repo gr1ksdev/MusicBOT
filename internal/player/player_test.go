@@ -275,6 +275,56 @@ func TestSkipThenStop(t *testing.T) {
 	}
 }
 
+func TestPlayNowAndRemoveQueued(t *testing.T) {
+	m, voice, _ := newTestManager(400)
+	defer m.Shutdown()
+	ctx := context.Background()
+
+	for _, title := range []string{"songA", "songB", "songC"} {
+		if _, _, _, err := m.Enqueue(ctx, testRef, title, "@alice", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "songA playing", func() bool { return voice.musicCount("songA#") >= 2 })
+
+	snap, _ := m.Snapshot(testRef)
+	if len(snap.Queue) != 2 {
+		t.Fatalf("queue len = %d, want 2 (songB, songC)", len(snap.Queue))
+	}
+	byTitle := map[string]int64{}
+	for _, e := range snap.Queue {
+		if e.ID == 0 {
+			t.Fatalf("queued entry %q has ID 0; Enqueue must assign IDs", e.Title)
+		}
+		byTitle[e.Title] = e.ID
+	}
+
+	// Play now: songC jumps ahead of songB and starts immediately.
+	if _, ok := m.PlayNowQueued(testRef, byTitle["songC"]); !ok {
+		t.Fatal("PlayNowQueued returned ok=false")
+	}
+	waitFor(t, "songC playing after play-now", func() bool { return voice.musicCount("songC#") >= 2 })
+	snap, _ = m.Snapshot(testRef)
+	if len(snap.Queue) != 1 || snap.Queue[0].Title != "songB" {
+		t.Fatalf("queue after play-now = %v, want [songB]", snap.Queue)
+	}
+
+	// Remove: songB leaves the queue without ever playing.
+	if _, ok := m.RemoveQueued(testRef, byTitle["songB"]); !ok {
+		t.Fatal("RemoveQueued returned ok=false")
+	}
+	snap, _ = m.Snapshot(testRef)
+	if len(snap.Queue) != 0 {
+		t.Fatalf("queue after remove = %d, want 0", len(snap.Queue))
+	}
+	if _, ok := m.RemoveQueued(testRef, byTitle["songB"]); ok {
+		t.Fatal("RemoveQueued on removed entry should report ok=false")
+	}
+	if _, ok := m.PlayNowQueued(testRef, 999999); ok {
+		t.Fatal("PlayNowQueued on unknown ID should report ok=false")
+	}
+}
+
 func TestSnapshotUsesQueueFrontMetadataBeforePop(t *testing.T) {
 	m, _, _ := newTestManager(10)
 	defer m.Shutdown()

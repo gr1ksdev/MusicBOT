@@ -50,6 +50,7 @@ func TestPanelCaptionClickableTitleAndProgress(t *testing.T) {
 func TestPanelKeyboardIconOnlyNoFonte(t *testing.T) {
 	svc := &Service{}
 	snap := player.Snapshot{
+		ChatID:            -1001234567890,
 		State:             player.StatePlaying,
 		CurrentWebpageURL: "https://music.youtube.com/watch?v=abc",
 	}
@@ -59,11 +60,27 @@ func TestPanelKeyboardIconOnlyNoFonte(t *testing.T) {
 			if btn.Url != "" {
 				t.Errorf("URL button must not exist (Fonte removed), got %q -> %s", btn.Text, btn.Url)
 			}
-			if btn.CallbackData == "mb:7:toggle" && btn.Text != "⏸" {
-				t.Errorf("pause button = %q, want icon-only ⏸", btn.Text)
+			if btn.CallbackData == "controls pause -1001234567890" {
+				if btn.Text != "II" {
+					t.Errorf("pause button = %q, want icon-only II", btn.Text)
+				}
+				if btn.Style != "success" {
+					t.Errorf("pause button style = %q, want success (green) while playing", btn.Style)
+				}
 			}
-			if btn.CallbackData == "mb:7:skip" && btn.Text != "⏭" {
-				t.Errorf("skip button = %q, want icon-only ⏭", btn.Text)
+			if btn.CallbackData == "controls skip -1001234567890" && btn.Text != "‣‣I" {
+				t.Errorf("skip button = %q, want icon-only ‣‣I", btn.Text)
+			}
+			if btn.CallbackData == "controls stop -1001234567890" {
+				if btn.Text != "▢" {
+					t.Errorf("stop button = %q, want ▢", btn.Text)
+				}
+				if btn.Style != "danger" {
+					t.Errorf("stop button style = %q, want danger (red)", btn.Style)
+				}
+			}
+			if btn.CallbackData == "controls replay -1001234567890" && btn.Text != "⥁" {
+				t.Errorf("replay button = %q, want ⥁", btn.Text)
 			}
 		}
 	}
@@ -72,10 +89,54 @@ func TestPanelKeyboardIconOnlyNoFonte(t *testing.T) {
 	kb = svc.panelKeyboard(snap, 7, "player")
 	for _, row := range kb.InlineKeyboard {
 		for _, btn := range row {
-			if btn.CallbackData == "mb:7:toggle" && btn.Text != "▶" {
-				t.Errorf("paused toggle button = %q, want icon-only ▶", btn.Text)
+			if btn.CallbackData == "controls resume -1001234567890" {
+				if btn.Text != "▷" {
+					t.Errorf("paused resume button = %q, want icon-only ▷", btn.Text)
+				}
+				if btn.Style != "danger" {
+					t.Errorf("paused resume button style = %q, want danger (red)", btn.Style)
+				}
 			}
 		}
+	}
+}
+
+func TestPanelKeyboardQueueButtons(t *testing.T) {
+	svc := &Service{}
+	snap := player.Snapshot{
+		ChatID: -1001234567890,
+		State:  player.StatePlaying,
+		Queue: []*player.QueueEntry{
+			{ID: 11, Title: "Primeira música da fila", WebpageURL: "https://music.youtube.com/watch?v=x"},
+			{ID: 12, Title: "Segunda"},
+		},
+	}
+	kb := svc.panelKeyboard(snap, 3, "queue")
+	if len(kb.InlineKeyboard) != 3 {
+		t.Fatalf("queue keyboard rows = %d, want 2 entries + back row", len(kb.InlineKeyboard))
+	}
+	row := kb.InlineKeyboard[0]
+	if len(row) != 4 {
+		t.Fatalf("queue row buttons = %d, want 4 (number, title, play, delete)", len(row))
+	}
+	if row[0].Text != "1" || row[0].Disabled == nil {
+		t.Errorf("number button = %+v, want disabled \"1\"", row[0])
+	}
+	if row[1].Url == "" || row[1].Disabled != nil {
+		t.Errorf("title button with source URL = %+v, want URL button", row[1])
+	}
+	if row[2].Text != "▷" || row[2].CallbackData != "controls playnow -1001234567890 11" || row[2].Style != "success" {
+		t.Errorf("play-now button = %+v, want ▷ controls playnow … 11 success", row[2])
+	}
+	if row[3].Text != "🗑" || row[3].CallbackData != "controls del -1001234567890 11" || row[3].Style != "danger" {
+		t.Errorf("delete button = %+v, want 🗑 controls del … 11 danger", row[3])
+	}
+	if kb.InlineKeyboard[1][1].Url != "" || kb.InlineKeyboard[1][1].Disabled == nil {
+		t.Errorf("title button without source URL = %+v, want disabled", kb.InlineKeyboard[1][1])
+	}
+	back := kb.InlineKeyboard[2][0]
+	if back.CallbackData != "controls back -1001234567890" {
+		t.Errorf("back button callback = %q", back.CallbackData)
 	}
 }
 
@@ -112,6 +173,14 @@ func TestShouldSuppressPanelWhilePreparing(t *testing.T) {
 	}
 	if !shouldSuppressPanel(idleQueued, false, false) {
 		t.Error("idle before first pop should be suppressed (brief pre-pop state)")
+	}
+
+	idleEmpty := player.Snapshot{State: player.StateIdle}
+	if !shouldSuppressPanel(idleEmpty, false, false) {
+		t.Error("idle-empty first panel must be suppressed (post-stop state must not resurrect the player)")
+	}
+	if shouldSuppressPanel(idleEmpty, true, false) {
+		t.Error("existing panel must never be suppressed")
 	}
 }
 

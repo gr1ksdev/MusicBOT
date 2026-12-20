@@ -99,7 +99,7 @@ func (s *Service) Register(dispatcher *ext.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCommand("resume", s.handleResume))
 	dispatcher.AddHandler(handlers.NewCommand("stop", s.handleStop))
 	dispatcher.AddHandler(handlers.NewCommand("seek", s.handleSeek))
-	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("mb:"), s.handleCallback))
+	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("controls "), s.handleCallback))
 }
 
 // OnSnapshot is the player.Manager update callback: it (re)renders the
@@ -274,7 +274,7 @@ func shouldSuppressPanel(snap player.Snapshot, hasExisting bool, force bool) boo
 	if snap.State == player.StatePreparing {
 		return true
 	}
-	if snap.State == player.StateIdle && snap.Current == nil && len(snap.Queue) > 0 && snap.LastError == "" && !snap.WaitingForVC {
+	if snap.State == player.StateIdle && snap.Current == nil && snap.LastError == "" && !snap.WaitingForVC {
 		return true
 	}
 	return false
@@ -461,6 +461,7 @@ func (s *Service) handleStop(b *gotgbot.Bot, ctx *ext.Context) error {
 		return s.reply(ctx, "Use /stop num supergrupo. 🎧")
 	}
 	_, had := s.players.Stop(ref)
+	s.clearPanel(ref.ID)
 	if !had {
 		return s.reply(ctx, "Já está parado.")
 	}
@@ -504,26 +505,18 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		_, _ = b.AnswerCallbackQuery(cq.Id, &gotgbot.AnswerCallbackQueryOpts{Text: text})
 	}
 
-	parts := strings.SplitN(cq.Data, ":", 3)
-	if len(parts) != 3 || parts[0] != "mb" {
+	// Callback format: "controls <action> <chatID> [entryID]".
+	fields := strings.Fields(cq.Data)
+	if len(fields) < 3 || fields[0] != "controls" {
 		answer("Botão inválido.")
 		return nil
 	}
-	gen, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
+	cbChatID, err := strconv.ParseInt(fields[2], 10, 64)
+	if err != nil || cbChatID != chatID {
 		answer("Botão inválido.")
 		return nil
 	}
-	action := parts[2]
-
-	s.mu.Lock()
-	panel := s.panels[chatID]
-	current := panel != nil && panel.gen == gen
-	s.mu.Unlock()
-	if !current {
-		answer("Painel antigo — use /now para abrir um novo.")
-		return nil
-	}
+	action := fields[1]
 
 	ref := player.ChatRef{ID: chatID, Username: chat.Username}
 
@@ -534,7 +527,17 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 	case "back":
 		s.setView(chatID, "player")
 		answer("")
-	case "toggle":
+	case "pause", "resume":
+		if cur, has := s.players.Snapshot(ref); has {
+			if action == "pause" && cur.Paused {
+				answer("⏸ Pausado")
+				return nil
+			}
+			if action == "resume" && !cur.Paused {
+				answer("▶ Continuando")
+				return nil
+			}
+		}
 		snap, ok := s.players.TogglePause(ref)
 		if !ok {
 			answer("Nada tocando.")
@@ -553,21 +556,45 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		answer("⏭ Pulando")
 	case "stop":
 		s.players.Stop(ref)
-		s.setView(chatID, "player")
+		s.clearPanel(chatID)
 		answer("⏹ Parado")
-	case "loop":
+		return nil
+	case "replay":
 		_, loop := s.players.ToggleLoop(ref)
 		if loop {
 			answer("🔁 Loop ligado")
 		} else {
 			answer("Loop desligado")
 		}
-	case "back30":
+	case "seekback":
 		s.players.Seek(ref, -30*time.Second)
 		answer("⏪ -30s")
-	case "fwd30":
+	case "seekfwd":
 		s.players.Seek(ref, 30*time.Second)
 		answer("⏩ +30s")
+	case "playnow", "del":
+		if len(fields) < 4 {
+			answer("Botão inválido.")
+			return nil
+		}
+		entryID, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			answer("Botão inválido.")
+			return nil
+		}
+		if action == "playnow" {
+			if _, ok := s.players.PlayNowQueued(ref, entryID); !ok {
+				answer("Essa faixa não está mais na fila.")
+				return nil
+			}
+			answer("▶ Tocando agora")
+		} else {
+			if _, ok := s.players.RemoveQueued(ref, entryID); !ok {
+				answer("Essa faixa não está mais na fila.")
+				return nil
+			}
+			answer("🗑 Removida da fila")
+		}
 	default:
 		answer("Ação desconhecida.")
 		return nil
@@ -577,6 +604,32 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		s.render(snap, true)
 	}
 	return nil
+}
+
+// clearPanel deletes the panel message (when the bot has permission) and
+// resets its tracking state, so no empty idle panel is sent afterwards.
+// Deleting is best-effort: without delete permission the panel stays, but
+// its tracked messageID is cleared so renders stop resurrecting it.
+func (s *Service) clearPanel(chatID int64) {
+	s.mu.Lock()
+	p := s.panels[chatID]
+	var messageID int64
+	if p != nil {
+		messageID = p.messageID
+		p.messageID = 0
+		p.view = "player"
+		p.sig = ""
+		p.hasPhoto = false
+		p.photoFileID = ""
+		p.thumbKey = ""
+		p.nextAllowed = time.Time{}
+	}
+	s.mu.Unlock()
+	if messageID != 0 && s.bot != nil {
+		if _, err := s.bot.DeleteMessage(chatID, messageID, nil); err != nil && s.logger != nil {
+			s.logger.Debug("delete panel on stop failed", "chat_id", chatID, "error", err)
+		}
+	}
 }
 
 func (s *Service) setView(chatID int64, view string) {
@@ -818,12 +871,11 @@ func (s *Service) panelCaption(snap player.Snapshot, view string) (string, strin
 		if len(snap.Queue) == 0 {
 			b.WriteString("Nenhuma música na fila.")
 		} else {
-			for i, e := range snap.Queue {
-				if i >= 8 {
-					fmt.Fprintf(&b, "\n…e mais %d", len(snap.Queue)-8)
-					break
-				}
-				fmt.Fprintf(&b, "%d. %s\n", i+1, esc(truncateRunes(e.Title, 70)))
+			// Titles/positions live on the queue buttons below; the
+			// caption only summarizes.
+			fmt.Fprintf(&b, "%d música(s) na fila — use os botões abaixo.", len(snap.Queue))
+			if len(snap.Queue) > queueButtonLimit {
+				fmt.Fprintf(&b, "\nMostrando %d de %d.", queueButtonLimit, len(snap.Queue))
 			}
 		}
 		return strings.TrimSpace(b.String()), "queue|" + snap.CurrentTitle + "|" + snap.CurrentThumbURL + "|" + queueSig(snap.Queue)
@@ -993,41 +1045,80 @@ func largestPhotoID(msg *gotgbot.Message) string {
 func queueSig(queue []*player.QueueEntry) string {
 	parts := make([]string, 0, len(queue))
 	for _, e := range queue {
-		parts = append(parts, e.Title)
+		parts = append(parts, fmt.Sprintf("%d:%s", e.ID, e.Title))
 	}
 	return strings.Join(parts, ";")
 }
 
+// queueButtonLimit caps how many queued tracks get button rows in the
+// queue view (the caption notes when more exist).
+const queueButtonLimit = 10
+
+// Button styles (Telegram Bot API): "success" = green, "danger" = red.
+const (
+	btnGreen = "success"
+	btnRed   = "danger"
+)
+
 func (s *Service) panelKeyboard(snap player.Snapshot, gen int64, view string) gotgbot.InlineKeyboardMarkup {
-	cb := func(action string) string { return fmt.Sprintf("mb:%d:%s", gen, action) }
+	// Callback format: "controls <action> <chatID> [entryID]".
+	cb := func(action string) string { return fmt.Sprintf("controls %s %d", action, snap.ChatID) }
+	cbID := func(action string, entryID int64) string {
+		return fmt.Sprintf("controls %s %d %d", action, snap.ChatID, entryID)
+	}
 
 	if view == "queue" {
-		return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{
-			{Text: "⬅️", CallbackData: cb("back")},
-		}}}
+		rows := make([][]gotgbot.InlineKeyboardButton, 0, queueButtonLimit+1)
+		for i, e := range snap.Queue {
+			if i >= queueButtonLimit {
+				break
+			}
+			titleBtn := gotgbot.InlineKeyboardButton{
+				Text:     truncateRunes(e.Title, 28),
+				Disabled: &gotgbot.DisabledButton{},
+			}
+			if e.WebpageURL != "" {
+				titleBtn.Disabled = nil
+				titleBtn.Url = e.WebpageURL
+			}
+			rows = append(rows, []gotgbot.InlineKeyboardButton{
+				{Text: fmt.Sprintf("%d", i+1), Disabled: &gotgbot.DisabledButton{}},
+				titleBtn,
+				{Text: "▷", CallbackData: cbID("playnow", e.ID), Style: btnGreen},
+				{Text: "🗑", CallbackData: cbID("del", e.ID), Style: btnRed},
+			})
+		}
+		rows = append(rows, []gotgbot.InlineKeyboardButton{
+			{Text: "⬅️", CallbackData: cb("back"), Style: btnGreen},
+		})
+		return gotgbot.InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 
-	// Icon-only buttons (no text labels).
-	pauseLabel := "⏸"
+	// Icon-only buttons (no text labels). Colors: controls green while
+	// playing; the play/pause toggle turns red while paused; stop is
+	// always red.
+	toggleBtn := gotgbot.InlineKeyboardButton{Text: "II", CallbackData: cb("pause"), Style: btnGreen}
 	if snap.Paused {
-		pauseLabel = "▶"
+		toggleBtn.Text = "▷"
+		toggleBtn.CallbackData = cb("resume")
+		toggleBtn.Style = btnRed
 	}
-	loopLabel := "🔁"
+	loopLabel := "⥁"
 	if snap.Loop {
-		loopLabel = "🔁✓"
+		loopLabel = "⥁✓"
 	}
 	secondRow := []gotgbot.InlineKeyboardButton{
-		{Text: "📃", CallbackData: cb("queue")},
-		{Text: loopLabel, CallbackData: cb("loop")},
-		{Text: "⏹", CallbackData: cb("stop")},
+		{Text: "📃", CallbackData: cb("queue"), Style: btnGreen},
+		{Text: loopLabel, CallbackData: cb("replay"), Style: btnGreen},
+		{Text: "▢", CallbackData: cb("stop"), Style: btnRed},
 	}
 
 	return gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{
 		{
-			{Text: "⏪", CallbackData: cb("back30")},
-			{Text: pauseLabel, CallbackData: cb("toggle")},
-			{Text: "⏩", CallbackData: cb("fwd30")},
-			{Text: "⏭", CallbackData: cb("skip")},
+			{Text: "⏪", CallbackData: cb("seekback"), Style: btnGreen},
+			toggleBtn,
+			{Text: "⏩", CallbackData: cb("seekfwd"), Style: btnGreen},
+			{Text: "‣‣I", CallbackData: cb("skip"), Style: btnGreen},
 		},
 		secondRow,
 	}}

@@ -148,6 +148,30 @@ instruções (nunca cai pro gotd em silêncio). Pra voltar: `VOICE_ENGINE=gotd`
 No Docker: `docker build --build-arg WITH_NTGCALLS=1 .` e rode com
 `-e VOICE_ENGINE=ntgcalls`. O build padrão (sem o arg) não muda.
 
+## Deploy na VPS (imagem pronta)
+
+A cada push na `main`, o workflow `.github/workflows/container.yml`
+builda a imagem `linux/amd64` já com NTgCalls e publica no GHCR como
+`ghcr.io/gr1ksdev/musicbot:latest` (mais uma tag `sha-<curto>` por
+commit, pra rollback trocando a tag no compose). Na VPS não se
+builda nada — só baixa:
+
+```bash
+git clone https://github.com/gr1ksdev/MusicBOT && cd MusicBOT
+cp .env.example .env   # preencher as essenciais
+docker compose pull
+docker compose up -d
+```
+
+No `.env` da VPS: `VOICE_ENGINE=ntgcalls` (a imagem já vem com a
+lib), `OWNER_ID` pro `/admin`/`/clean` e `APP_URL` HTTPS se for usar
+webhook/miniapp — nesse caso descomente o `ports:` no
+`docker-compose.yml` e aponte o proxy reverso pra porta interna.
+Cache, sessão e contas do pool ficam nos volumes nomeados e
+sobrevivem a `pull`/`up` novos. O pacote GHCR nasce privado: deixe-o
+público nas configurações do pacote (o repo já é público) ou faça
+`docker login ghcr.io` na VPS antes do `pull`.
+
 O log mostra a duração do join em partes (`joined voice chat (ntgcalls)`
 com `join_duration`, `join_rpc_duration`, `connect_duration`) pra comparar
 com o motor gotd no mesmo grupo/música em cache, e o

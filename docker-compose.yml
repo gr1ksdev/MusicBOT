@@ -1,7 +1,11 @@
 services:
   bot:
-    # Para o motor NTgCalls: WITH_NTGCALLS=1 no build e
-    # VOICE_ENGINE=ntgcalls no .env. Padrão: build Go puro, engine gotd.
+    # Imagem pronta do GHCR (buildada pelo workflow a cada push na
+    # main, já com NTgCalls): na VPS é só `docker compose pull`.
+    # O build: continua aqui pro dev local (`docker compose up
+    # --build`); pra NTgCalls no build local, WITH_NTGCALLS=1 e
+    # VOICE_ENGINE=ntgcalls no .env. Padrão local: Go puro, gotd.
+    image: ghcr.io/gr1ksdev/musicbot:latest
     build:
       context: .
       args:
@@ -15,6 +19,11 @@ services:
       - music-cache:/data/cache
       - music-session:/data/session
       - music-accounts:/data/accounts
+    # Webhook/miniapp: descomente pra expor a porta interna (PORT,
+    # padrão 8000) pro proxy reverso apontar pra cá. Em polling sem
+    # painel, não precisa.
+    # ports:
+    #   - "8000:8000"
     restart: unless-stopped
 
 volumes:

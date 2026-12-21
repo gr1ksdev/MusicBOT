@@ -10,7 +10,7 @@ ARG WITH_NTGCALLS=0
 RUN if [ "$WITH_NTGCALLS" = "1" ]; then \
       apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates \
       && rm -rf /var/lib/apt/lists/* \
-      && ./scripts/fetch-ntgcalls.sh \
+      && bash scripts/fetch-ntgcalls.sh \
       && CGO_ENABLED=1 go build -tags ntgcalls -trimpath -o /musicbot ./cmd/bot \
       && cp third_party/ntgcalls/libntgcalls.so /libntgcalls.so ; \
     else \

@@ -8,7 +8,7 @@ COPY . .
 # keeps the pure-Go static binary exactly as before.
 ARG WITH_NTGCALLS=0
 RUN if [ "$WITH_NTGCALLS" = "1" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates \
+      apt-get update && apt-get install -y --no-install-recommends unzip curl ca-certificates zlib1g-dev \
       && rm -rf /var/lib/apt/lists/* \
       && bash scripts/fetch-ntgcalls.sh \
       && CGO_ENABLED=1 go build -tags ntgcalls -trimpath -o /musicbot ./cmd/bot \
@@ -19,7 +19,7 @@ RUN if [ "$WITH_NTGCALLS" = "1" ]; then \
     fi
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 \
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -d /data -s /bin/sh app \
     && mkdir -p /data/cache /data/session /data/accounts \

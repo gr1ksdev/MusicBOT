@@ -10,7 +10,9 @@
 //     call session and are never reset between tracks. Pause, buffering,
 //     seek and track changes emit silence frames instead of freezing the
 //     RTP clock.
-//   - Only one chat plays at a time in the MVP (one assistant account).
+//   - Without a VoicePool only one chat plays at a time (one assistant
+//     account, the MVP behavior). With Options.VoicePool each chat
+//     acquires its own assistant account and chats play concurrently.
 package player
 
 import (
@@ -20,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -37,6 +40,18 @@ type VoiceSession interface {
 	Join(ctx context.Context, ref ChatRef) error
 	WriteAudio(pkt *rtp.Packet) error
 	Leave(ctx context.Context, ref ChatRef) error
+}
+
+// VoicePool hands out assistant-account voice sessions, one per chat,
+// so several chats can play at the same time (multi-call). Acquire
+// reserves a free account for ref and returns its session plus an
+// idempotent release func; the player releases the account when the
+// chat leaves the call, finishes, or fails to join. Acquire must not
+// block indefinitely: when no account is free it returns an error
+// promptly (that error is surfaced in the chat snapshot and the log),
+// honoring ctx cancellation.
+type VoicePool interface {
+	Acquire(ctx context.Context, ref ChatRef) (VoiceSession, func(), error)
 }
 
 // QueueEntry is a resolved-but-not-yet-playing track.
@@ -189,8 +204,14 @@ var fallbackSilence = []byte{0xF8, 0xFF, 0xFE}
 
 // Options configures a Manager.
 type Options struct {
-	Preparer  Preparer
-	Voice     VoiceSession
+	Preparer Preparer
+	// Voice is the single assistant session used when VoicePool is
+	// nil (one active call at a time, original MVP behavior).
+	Voice VoiceSession
+	// VoicePool, when set, replaces Voice: each chat acquires its
+	// own assistant account (speculative pre-join included) and
+	// chats play concurrently, bounded by the number of accounts.
+	VoicePool VoicePool
 	Producer  ProducerFactory
 	Logger    *slog.Logger
 	OnUpdate  func(Snapshot)
@@ -198,15 +219,19 @@ type Options struct {
 	FrameDur  time.Duration // override for tests; default 20ms
 	Startup   int           // frames to buffer before first music frame
 	SeekStart int           // frames to buffer after a seek
-	// IdleTimeout is how long the worker stays joined to the voice chat
-	// after the queue empties before leaving. Default 10 minutes.
+	// IdleTimeout is how long the worker stays joined to the voice
+	// chat after the queue empties before leaving and freeing the
+	// assistant account. Zero leaves immediately; negative means
+	// the default (60s). A paused track is not idle: it stays.
 	IdleTimeout time.Duration
 }
 
-// Manager owns all per-chat players and enforces one active call (MVP).
+// Manager owns all per-chat players. Without a VoicePool it enforces
+// one active call; with one, concurrency is bounded by the pool.
 type Manager struct {
 	preparer    Preparer
 	voice       VoiceSession
+	pool        VoicePool
 	producer    ProducerFactory
 	logger      *slog.Logger
 	onUpdate    func(Snapshot)
@@ -247,12 +272,13 @@ func NewManager(opts Options) *Manager {
 		seekBuf = 10
 	}
 	idleTimeout := opts.IdleTimeout
-	if idleTimeout <= 0 {
-		idleTimeout = 10 * time.Minute
+	if idleTimeout < 0 {
+		idleTimeout = 60 * time.Second
 	}
 	return &Manager{
 		preparer:    opts.Preparer,
 		voice:       opts.Voice,
+		pool:        opts.VoicePool,
 		producer:    opts.Producer,
 		logger:      logger,
 		onUpdate:    opts.OnUpdate,
@@ -484,12 +510,18 @@ func (m *Manager) Enqueue(ctx context.Context, ref ChatRef, input, requestedByNa
 	return snap, pos, len(entries), nil
 }
 
-// joinFuture is an in-flight speculative Join started by Enqueue.
+// joinFuture is an in-flight speculative Join started by Enqueue. With
+// a VoicePool it also owns the acquired account (voice+release) until
+// the worker takes it over or the claim is orphaned; voice is nil when
+// the pool had no free account (done then already carries that error
+// and no join was attempted — the worker retries the acquire itself).
 type joinFuture struct {
-	done   chan error
-	cancel context.CancelFunc
-	refs   int  // Enqueue claims not yet released (guarded by ChatPlayer.mu)
-	taken  bool // consumed by the worker (guarded by ChatPlayer.mu)
+	done    chan error
+	cancel  context.CancelFunc
+	refs    int  // Enqueue claims not yet released (guarded by ChatPlayer.mu)
+	taken   bool // consumed by the worker (guarded by ChatPlayer.mu)
+	voice   VoiceSession
+	release func()
 }
 
 // claimPrejoin starts (or claims) a speculative join when the player is
@@ -506,13 +538,31 @@ func (p *ChatPlayer) claimPrejoin() *joinFuture {
 		p.prejoin.refs++
 		return p.prejoin
 	}
-	joinCtx, cancel := context.WithTimeout(m.ctx, 150*time.Second)
-	f := &joinFuture{done: make(chan error, 1), cancel: cancel, refs: 1}
-	p.prejoin = f
 	ref := p.ref // capture under lock: ref.Username may be updated later
+	voice := m.voice
+	var release func()
+	if m.pool != nil {
+		v, rel, err := m.pool.Acquire(m.ctx, ref)
+		if err != nil {
+			// No free account right now: remember the failure so
+			// the worker can retry the acquire (an account may
+			// free up during Resolve) and, failing that, surface
+			// it in the snapshot instead of joining silently.
+			m.logger.Warn("no assistant account free for pre-join; worker will retry", "chat_id", ref.ID, "error", err)
+			_, cancel := context.WithCancel(m.ctx)
+			f := &joinFuture{done: make(chan error, 1), cancel: cancel, refs: 1}
+			f.done <- err
+			p.prejoin = f
+			return f
+		}
+		voice, release = v, rel
+	}
+	joinCtx, cancel := context.WithTimeout(m.ctx, 150*time.Second)
+	f := &joinFuture{done: make(chan error, 1), cancel: cancel, refs: 1, voice: voice, release: release}
+	p.prejoin = f
 	m.logger.Info("joining voice chat (parallel with search/download)", "chat_id", ref.ID)
 	go func() {
-		err := m.voice.Join(joinCtx, ref)
+		err := voice.Join(joinCtx, ref)
 		cancel()
 		f.done <- err
 	}()
@@ -538,11 +588,14 @@ func (p *ChatPlayer) releasePrejoin(f *joinFuture) {
 		return
 	}
 	f.cancel()
-	if err := <-f.done; err == nil {
+	if err := <-f.done; err == nil && f.voice != nil {
 		leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = p.manager.voice.Leave(leaveCtx, p.ref)
+		_ = f.voice.Leave(leaveCtx, p.ref)
 		cancel()
 		p.manager.logger.Info("left voice chat (nothing to play)", "chat_id", p.ref.ID)
+	}
+	if f.release != nil {
+		f.release()
 	}
 }
 
@@ -558,23 +611,32 @@ func (p *ChatPlayer) takePrejoin() *joinFuture {
 	return f
 }
 
-// discardPrejoin cancels a speculative join nobody consumed and leaves
-// the call if it had already connected.
-func (p *ChatPlayer) discardPrejoin(f *joinFuture) {
+// discardPrejoin cancels a speculative join nobody consumed, leaves
+// the call if it had already connected and releases the pooled
+// account, if any. fallback is the worker's voice when ownership of
+// the future's voice was already transferred to the worker.
+func (p *ChatPlayer) discardPrejoin(f *joinFuture, fallback VoiceSession) {
 	if f == nil {
 		return
 	}
+	voice := f.voice
+	if voice == nil {
+		voice = fallback
+	}
 	f.cancel()
-	if err := <-f.done; err == nil {
+	if err := <-f.done; err == nil && voice != nil {
 		leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = p.manager.voice.Leave(leaveCtx, p.ref)
+		_ = voice.Leave(leaveCtx, p.ref)
 		cancel()
+	}
+	if f.release != nil {
+		f.release()
 	}
 }
 
 // startJoin launches a voice-chat join in the background and returns
 // its result channel, so it overlaps the track download.
-func (p *ChatPlayer) startJoin(ctx context.Context) chan error {
+func (p *ChatPlayer) startJoin(ctx context.Context, voice VoiceSession) chan error {
 	m := p.manager
 	done := make(chan error, 1)
 	p.mu.Lock()
@@ -583,7 +645,7 @@ func (p *ChatPlayer) startJoin(ctx context.Context) chan error {
 	m.logger.Info("joining voice chat (parallel with download)", "chat_id", ref.ID)
 	go func() {
 		joinCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
-		err := m.voice.Join(joinCtx, ref)
+		err := voice.Join(joinCtx, ref)
 		cancel()
 		done <- err
 	}()
@@ -598,6 +660,32 @@ func (m *Manager) Snapshot(ref ChatRef) (Snapshot, bool) {
 		return Snapshot{ChatID: ref.ID, ChatUsername: ref.Username, State: StateIdle, Generation: 1}, false
 	}
 	return p.Snapshot(), true
+}
+
+// ActiveCalls returns snapshots of the chats with a call in progress:
+// worker running and preparing, playing or paused. Keep-alive chats
+// sitting idle in a voice chat are not included. Sorted by chat id so
+// admin listings are stable.
+func (m *Manager) ActiveCalls() []Snapshot {
+	m.mu.Lock()
+	chats := make([]*ChatPlayer, 0, len(m.chats))
+	for _, p := range m.chats {
+		chats = append(chats, p)
+	}
+	m.mu.Unlock()
+	var out []Snapshot
+	for _, p := range chats {
+		snap := p.Snapshot()
+		if !snap.Running {
+			continue
+		}
+		switch snap.State {
+		case StatePreparing, StatePlaying, StatePaused:
+			out = append(out, snap)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ChatID < out[j].ChatID })
+	return out
 }
 
 // Resume (re)starts the worker for a chat with a non-empty queue. Used after
@@ -939,24 +1027,71 @@ func (p *ChatPlayer) run() {
 	prejoin := p.takePrejoin()
 	joined := false
 
-	// One active call at a time (single assistant account in the MVP).
-	select {
-	case m.slots <- struct{}{}:
-	case <-ctx.Done():
-		p.discardPrejoin(prejoin)
-		p.mu.Lock()
-		p.running = false
-		p.mu.Unlock()
-		return
+	// Voice ownership for this worker run. Without a pool it is the
+	// single shared session and the slot below enforces one active
+	// call (original behavior). With a pool the worker owns one
+	// acquired account — inherited from the pre-join when Enqueue
+	// already reserved it — and releases it on every exit path
+	// (leave, finish, join failure, stop, shutdown).
+	voice := m.voice
+	var releaseVoice func()
+	if m.pool != nil {
+		voice = nil
+		if prejoin != nil && prejoin.voice != nil {
+			voice, releaseVoice = prejoin.voice, prejoin.release
+			prejoin.voice, prejoin.release = nil, nil
+		} else {
+			// No pre-join (Resume, queue retained after a failure)
+			// or the pre-join found no free account: acquire now.
+			// The track stays queued on failure so /resume can
+			// retry once an account frees up; the error is visible
+			// in the snapshot (LastError) and the log.
+			v, rel, err := m.pool.Acquire(ctx, p.ref)
+			if err != nil {
+				if prejoin != nil {
+					// Acquire-failed future: no join was attempted,
+					// done already carries the pre-join error.
+					<-prejoin.done
+					prejoin = nil
+				}
+				p.mu.Lock()
+				p.state = StateIdle
+				p.running = false
+				p.paused = false
+				p.lastErr = err.Error()
+				p.mu.Unlock()
+				m.logger.Warn("no assistant account available", "chat_id", p.ref.ID, "error", err)
+				p.notify(p.Snapshot())
+				return
+			}
+			voice, releaseVoice = v, rel
+			if prejoin != nil {
+				// Drop the acquire-failed pre-join future; the
+				// first track joins fresh with the account above.
+				<-prejoin.done
+				prejoin = nil
+			}
+		}
+	} else {
+		// One active call at a time (single assistant account).
+		select {
+		case m.slots <- struct{}{}:
+		case <-ctx.Done():
+			p.discardPrejoin(prejoin, voice)
+			p.mu.Lock()
+			p.running = false
+			p.mu.Unlock()
+			return
+		}
+		defer func() { <-m.slots }()
 	}
-	defer func() { <-m.slots }()
 
 	defer func() {
 		p.cancelPrefetch()
 		if prejoin != nil {
 			// Never consumed (stop/shutdown before the first track):
 			// do not leave the assistant sitting in a silent call.
-			p.discardPrejoin(prejoin)
+			p.discardPrejoin(prejoin, voice)
 			prejoin = nil
 		}
 		p.mu.Lock()
@@ -969,10 +1104,13 @@ func (p *ChatPlayer) run() {
 		p.paused = false
 		p.skipReq = false
 		p.mu.Unlock()
-		if joined {
+		if joined && voice != nil {
 			leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_ = m.voice.Leave(leaveCtx, p.ref)
+			_ = voice.Leave(leaveCtx, p.ref)
 			cancel()
+		}
+		if releaseVoice != nil {
+			releaseVoice()
 		}
 		p.notify(p.Snapshot())
 	}()
@@ -993,29 +1131,52 @@ func (p *ChatPlayer) run() {
 			return
 		}
 		if len(p.queue) == 0 {
-			if !joined || m.idleTimeout <= 0 {
+			if !joined {
 				p.state = StateIdle
 				p.mu.Unlock()
 				p.notify(p.Snapshot())
 				return
 			}
-			// Keep-alive: stay joined to the voice chat waiting for the
-			// next /play instead of leaving and paying the ICE join
-			// cost again. Wakes on Enqueue/Stop/Resume or idle timeout.
+			// Idle leave: stay joined only briefly waiting for the
+			// next /play (avoids paying the join cost again on a
+			// quick follow-up), then leave and free the account.
+			// The deadline is fixed when the queue empties: stray
+			// wakes (Resume/PlayNow/stale buffered signals) must
+			// NOT restart it, or the assistant sits in a silent
+			// call forever. Only real work (queued track or stop)
+			// breaks the wait.
 			p.state = StateIdle
 			p.mu.Unlock()
 			p.notify(p.Snapshot())
-			timer := time.NewTimer(m.idleTimeout)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-p.wake:
-				timer.Stop()
-				continue
-			case <-timer.C:
-				return
+			idleStart := time.Now()
+			deadline := idleStart.Add(m.idleTimeout)
+		idleWait:
+			for {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					m.logger.Info("leaving voice chat (idle)", "chat_id", p.ref.ID, "idle_for", time.Since(idleStart).Round(time.Millisecond).String())
+					return
+				}
+				timer := time.NewTimer(remaining)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-p.wake:
+					timer.Stop()
+					p.mu.Lock()
+					work := len(p.queue) > 0 || p.stopReq
+					p.mu.Unlock()
+					if work {
+						break idleWait
+					}
+					// Spurious wake: keep waiting on the same deadline.
+				case <-timer.C:
+					m.logger.Info("leaving voice chat (idle)", "chat_id", p.ref.ID, "idle_for", time.Since(idleStart).Round(time.Millisecond).String())
+					return
+				}
 			}
+			continue
 		}
 		entry := p.queue[0]
 		p.queue = p.queue[1:]
@@ -1040,7 +1201,7 @@ func (p *ChatPlayer) run() {
 				joinWasPrejoin = true
 				prejoin = nil
 			} else {
-				joinDone = p.startJoin(ctx)
+				joinDone = p.startJoin(ctx, voice)
 			}
 		}
 
@@ -1076,7 +1237,7 @@ func (p *ChatPlayer) run() {
 					p.mu.Unlock()
 					if !more {
 						leaveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-						_ = m.voice.Leave(leaveCtx, p.ref)
+						_ = voice.Leave(leaveCtx, p.ref)
 						cancel()
 						joined = false
 						m.logger.Info("left voice chat (track failed, queue empty)", "chat_id", p.ref.ID)
@@ -1112,7 +1273,7 @@ func (p *ChatPlayer) run() {
 				preCancel = nil
 			}
 		}
-		if _, isFP := m.filePublisher(); !isFP {
+		if _, isFP := filePublisherOf(voice); !isFP {
 			pctx, pcancel := context.WithCancel(ctx)
 			if prod, perr := m.producer.Start(pctx, prepared.FilePath, 0); perr == nil {
 				preProducer = prod
@@ -1130,7 +1291,7 @@ func (p *ChatPlayer) run() {
 				// lost; this worker now owns the single-call slot, so
 				// retry the join for real.
 				m.logger.Info("prejoin lost to another call; joining now", "chat_id", p.ref.ID)
-				err = <-p.startJoin(ctx)
+				err = <-p.startJoin(ctx, voice)
 			}
 			if err != nil {
 				// Final join failure: WARN in the log and lastErr in
@@ -1186,7 +1347,7 @@ func (p *ChatPlayer) run() {
 		// transition (natural end or skip) never waits on a download.
 		p.maybePrefetch()
 
-		oc, playErr := p.playTrack(ctx, entry, prepared, preProducer)
+		oc, playErr := p.playTrack(ctx, voice, entry, prepared, preProducer)
 		if preCancel != nil {
 			preCancel()
 			preCancel = nil
@@ -1257,16 +1418,19 @@ func (p *ChatPlayer) resetRTPCounters() {
 
 var errVoiceWrite = errors.New("voice write failed")
 
-func (m *Manager) filePublisher() (FilePublisher, bool) {
-	fp, ok := m.voice.(FilePublisher)
+// filePublisherOf reports whether this chat's voice session publishes
+// whole files (RTMP/NTgCalls) instead of taking RTP packets. Checked
+// per session: pooled accounts each carry their own backend.
+func filePublisherOf(voice VoiceSession) (FilePublisher, bool) {
+	fp, ok := voice.(FilePublisher)
 	return fp, ok && fp.PublishEnabled()
 }
 
-func (p *ChatPlayer) playTrack(ctx context.Context, entry *QueueEntry, prepared *PreparedTrack, pre FrameStream) (outcome, error) {
+func (p *ChatPlayer) playTrack(ctx context.Context, voice VoiceSession, entry *QueueEntry, prepared *PreparedTrack, pre FrameStream) (outcome, error) {
 	m := p.manager
 
 	// RTMP/file backend: delegate the whole track to the publisher.
-	if fp, ok := m.filePublisher(); ok {
+	if fp, ok := filePublisherOf(voice); ok {
 		oc, err := fp.Publish(ctx, p.ref, prepared, p)
 		switch oc {
 		case PlayEnded:
@@ -1480,7 +1644,7 @@ func (p *ChatPlayer) playTrack(ctx context.Context, entry *QueueEntry, prepared 
 		p.ts += samplesPerFrame
 		p.prevSil = !isMusic
 
-		if err := m.voice.WriteAudio(pkt); err != nil {
+		if err := voice.WriteAudio(pkt); err != nil {
 			return outcomeError, fmt.Errorf("%w: %v", errVoiceWrite, err)
 		}
 

@@ -32,17 +32,19 @@ Combinações válidas:
 | `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS) ou `rpc` (TCP persistente da TypeTube) |
 | `TYPETUBE_TIMEOUT_MS` | `30000` | não | Timeout das chamadas TypeTube |
 | `MODE` / `APP_MODE` | `polling` | não | `polling` ou `webhook` (`MODE` tem precedência) |
-| `APP_URL` (alias `WEBHOOK_URL`) | — | no webhook | URL pública HTTPS; endpoint vira `APP_URL/telegram/webhook` |
+| `APP_URL` (alias `WEBHOOK_URL`) | — | no webhook / p/ admin | URL pública HTTPS; webhook em `APP_URL/telegram/webhook`, painel admin em `APP_URL/admin` (também em polling) |
 | `PORT` | `8000` | no webhook | Porta interna do servidor webhook (atrás de proxy/túnel) |
 | `ASSISTANT_MODE` | auto | não | `gotd`, `rtmp` ou `dryrun` |
 | `VOICE_ENGINE` | `gotd` | não | `gotd` (pion, Go puro) ou `ntgcalls` (nativo, CGO+tag; só com `ASSISTANT_MODE=gotd`) |
 | `TELEGRAM_APP_ID` (alias `APP_ID`) | — | gotd/rtmp | `api_id` do my.telegram.org |
 | `TELEGRAM_APP_HASH` (alias `APP_HASH`) | — | gotd/rtmp | `api_hash` correspondente |
 | `TELEGRAM_ASSISTANT_PHONE` (alias `ASSISTANT_PHONE`) | — (pergunta no terminal) | gotd/rtmp (1º login) | Número da conta assistente, formato internacional |
-| `ASSISTANT_SESSION_FILE` | `data/session.json` | não | Sessão MTProto persistida — **tratar como senha** |
+| `ASSISTANT_SESSION_FILE` | `data/session.json` | não | Sessão MTProto da conta legada — **tratar como senha**; entra no pool sem mover |
+| `ACCOUNTS_DIR` | `data/accounts` | não | Pool de contas assistentes (accounts.json + sessão por conta, 0700/0600) — **backup = backup das contas** |
 | `MUSIC_CACHE_DIR` | `data/cache` | não | Áudios baixados + thumbs (`thumbs/`) |
+| `IDLE_LEAVE_SECONDS` | `60` | não | Tempo na call após a fila esvaziar antes de sair/liberar a conta; `0` sai na hora, negativo volta ao padrão; pausado não conta, `/stop` sai na hora |
 | `CACHE_MAX_MB` | `500` | não | Teto do cache de áudios em MB; `0`/negativo desliga a limpeza |
-| `OWNER_ID` | — | não | ID numérico do dono; libera `/clean`. Vazio = desligado/silencioso |
+| `OWNER_ID` | — | não | ID numérico do dono; libera `/clean` e `/admin`. Vazio = desligado/silencioso |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | não | Caminhos das ferramentas; sem env explícito, `third_party/ffmpeg/` tem preferência sobre o `PATH` |
 | `OPUS_BITRATE` | `192k` | não | Bitrate do transcode Opus (WebRTC) quando não há stream-copy |
 | `DOWNLOAD_WORKERS` | `6` | não | Requests Range paralelos no download (chunks de 1 MiB) |
@@ -62,6 +64,7 @@ O `.env.example` é o template — copie para `.env` e preencha. Valores no ambi
 | `/seek <segundos>` | membros | Salta ±segundos (negativo volta) |
 | `/richplayer` | membros | Player **principal** em Rich Message (`sendRichMessage`, blocos tipados via gotgbot), criado automaticamente **só quando a reprodução começa** (estado `Playing`/`Paused`, isto é, após o join — nunca em `Preparing`, quando o resultado do join ainda é desconhecido; retries com backoff de 15s após falha de envio; `/now` atualiza) com capa/título/barra original `▰▱` + `pos/total`/fila **dentro da mesma mensagem** num bloco **details nativo** recolhível (resumo `📃 Fila: N faixas`, começa retraída) sem botão inline duplicado: o estado aberto/fechado é do servidor (o toque no resumo é só do cliente e não chega ao bot; cada edição de progresso reenvia `is_open`), e `/queue` força abrir de forma persistente; conteúdo até 5 faixas + "+N faixas na fila — /fila" e os controles (slot único play/pause + loop/skip/stop) `controls …` em fileira única no `reply_markup`, editado em tempo real (`editMessageText` + `rich_message`, coalescido, assinatura anti-edição-igual, progresso a cada ~5s, stop/fim apagam). Capa recusada (envio ou edição) degrada para sem-foto **naquela faixa** sem matar o painel; painel clássico é fallback enquanto nenhum rich existe — ao registrar, o rich **apaga o painel clássico** do chat, e enquanto o rich vive (ou está sendo criado) o clássico **nunca** renderiza (o `/queue` expande a fila do rich em vez de abrir a view clássica). Ao parar (botão ou `/stop`), o chat é marcado como parado **antes** do stop e todo render/edição é suprimido até o próximo `/play` — parar não envia nada |
 | `/clean` | dono (`OWNER_ID`) | Limpa todo o cache de áudios gerenciado, preservando tocando/próxima/prefetch/download em andamento; não mexe em fila/sessão/config; responde arquivos/MB liberados. Sem `OWNER_ID` ou para não-dono: silêncio total |
+| `/admin` | dono (`OWNER_ID`) | No privado, botão Mini App para `APP_URL/admin` (painel de contas/cache/calls). Sem `APP_URL`, avisa o dono o que falta; não-dono/sem `OWNER_ID`: silêncio total |
 | `/start`, `/help` | todos | Ajuda |
 
 Botões do player (só ícones, utilizáveis por qualquer membro; callbacks `controls <ação> <chatID> [id]`) — fileira única, somente estes 4 slots:
@@ -161,3 +164,11 @@ go vet ./...
 ```
 
 O binário é estático (`CGO_ENABLED=0`); o ffmpeg continua sendo ferramenta externa. O `Dockerfile` inclui ffmpeg na imagem final e persiste cache/sessão em volumes (`music-cache`, `music-session`).
+
+
+## Pool de contas e painel admin
+
+- **Pool:** cada grupo adquire uma conta assistente livre (uma call por conta; vários grupos simultâneos). Sem conta livre, a faixa fica na fila com erro visível no painel/log e `/resume` retenta. Conta com sessão revogada/flood sai de circulação e aparece no painel. Download de mídia da OneGrab usa qualquer conta conectada (prefere livre).
+- **Migração:** a conta legada (`ASSISTANT_SESSION_FILE`/`TELEGRAM_ASSISTANT_PHONE`) entra no pool sem mover o arquivo; remover a legada apaga o arquivo e não re-migra no restart.
+- **Painel:** `GET /admin` (HTML, sem dados) + `/api/admin/*` autenticado por `initData` do Telegram validado no servidor (HMAC com o token do bot, `auth_date` ≤ 24h) e restrito ao `OWNER_ID` — qualquer outro recebe 403. Login de conta nova em 3 passos (número → código → 2FA), estado temporário expirável (10 min), código/senha nunca logados nem persistidos, telefone só mascarado na API, rate limit nos endpoints de login.
+- **Player:** barra de progresso com 12 células; nova faixa tocando reenvia o player como mensagem nova (apaga a anterior); loop na mesma faixa não reenvia.

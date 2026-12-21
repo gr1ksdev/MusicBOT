@@ -47,8 +47,9 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
 | `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 5 controles); o painel clássico é só fallback se a criação do rich falhar |
 | `/clean` | Dono (`OWNER_ID`) | Limpa o cache de áudios baixados, preservando tocando/próxima; responde arquivos/MB liberados. Para qualquer outra pessoa (ou sem `OWNER_ID`) é silêncio total |
+| `/admin` | Dono (`OWNER_ID`) | No privado, manda botão Mini App pro painel admin (`APP_URL/admin`): contas assistentes (adicionar número→código→2FA, trocar, remover), cache e calls ativas. Silêncio total para qualquer outra pessoa |
 
-Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; sem botão duplicado — o estado aberto/fechado fica no servidor para persistir entre as edições de progresso (`/queue` força abrir; tocar no resumo expande na hora, como espiada)), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”.
+Os botões do player (só ícones, callbacks `controls …`) são uma fileira única — `[II/▷] [⥁] [‣‣I] [▢]` — e qualquer membro do grupo pode usá-los: play e pause são **um só slot** que alterna (`II` vermelho tocando, `▷` verde pausado), loop e pular azuis, parar sempre vermelho (seek ±30s agora é só pelo comando `/seek`). No rich player a fila fica **dentro da mensagem do player**, num bloco **nativo recolhível** do Telegram (`📃 Fila: N faixas`, começa retraída; sem botão duplicado — o estado aberto/fechado fica no servidor para persistir entre as edições de progresso (`/queue` força abrir; tocar no resumo expande na hora, como espiada)), e na visão `/queue` cada música tem botões de tocar agora e excluir. O aviso “foi adicionada à fila” tem um botão 🗑 para apagar a própria mensagem. O parar apaga o player sem enviar outro. Pedir música com outra tocando não cria player novo: só edita o contador do painel e deixa um aviso “foi adicionada à fila”. Quando uma **nova música começa a tocar**, o player é **reenviado como mensagem nova** no fim do chat (a anterior é apagada); pause/resume/seek/fila editam a mesma mensagem, e o loop reiniciando a mesma faixa não reenvia.
 
 ## Pré-requisitos
 
@@ -74,6 +75,8 @@ go build -o musicbot ./cmd/bot
 
 Na primeira execução em modo `gotd`, o login é **por número de telefone**: o bot pede o número (use `TELEGRAM_ASSISTANT_PHONE` no `.env` para fixá-lo ou digite no terminal), envia o código e pede a **senha 2FA** (digitação oculta), com nova tentativa em caso de código/senha errados. Depois a sessão fica salva em `ASSISTANT_SESSION_FILE` — **trate esse arquivo como uma senha**: permissão restrita, fora do Git. O número precisa já estar registrado no Telegram (o bot não cria contas).
 
+**Várias contas assistentes:** o bot mantém um pool de contas (`ACCOUNTS_DIR`, padrão `data/accounts`): cada grupo pega uma conta livre (uma call por conta, vários grupos ao mesmo tempo). A conta legada do `.env` entra no pool sem mover o arquivo. Com `APP_URL` (HTTPS público) e `OWNER_ID` definidos, o dono gerencia tudo pelo **painel admin** (`/admin` no privado → miniapp): adicionar conta (número → código → 2FA), trocar, remover, ver estado (livre/tocando/sessão revogada), cache e calls. O login do painel valida a assinatura `initData` do Telegram no servidor e só o `OWNER_ID` entra. **Backup de `data/accounts` é backup das contas** — guarde como senha.
+
 Sem credenciais do assistente, defina `ASSISTANT_MODE=dryrun`: comandos, fila, download e player funcionam, mas nenhum áudio real sai (útil para testar).
 
 ## Rodando com Docker
@@ -98,14 +101,16 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 | `ASSISTANT_MODE` | auto | `gotd` (WebRTC, VC interativa), `rtmp` (ffmpeg via chave de transmissão, só ouvintes) ou `dryrun` (sem áudio) |
 | `VOICE_ENGINE` | `gotd` | Quem negocia/transmite a call no modo gotd: `gotd` (pion, Go puro) ou `ntgcalls` (lib nativa, join rápido; exige build com tag, ver abaixo) |
 | `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
-| `APP_URL` | — | URL pública HTTPS no modo webhook (endpoint: `APP_URL/telegram/webhook`) |
-| `PORT` | `8000` | Porta interna do servidor webhook (atrás de proxy/túnel para o `APP_URL`) |
+| `APP_URL` | — | URL pública HTTPS: webhook (`APP_URL/telegram/webhook`) e painel admin (`APP_URL/admin`, também em polling) |
+| `PORT` | `8000` | Porta interna do servidor HTTP webhook/admin (atrás de proxy/túnel para o `APP_URL`) |
 | `TELEGRAM_APP_ID` / `TELEGRAM_APP_HASH` | — | Credenciais do assistente (my.telegram.org) |
 | `TELEGRAM_ASSISTANT_PHONE` | — (pergunta no terminal) | Número da conta assistente (`+55...`) |
-| `ASSISTANT_SESSION_FILE` | `data/session.json` | Sessão MTProto do assistente |
+| `ASSISTANT_SESSION_FILE` | `data/session.json` | Sessão MTProto da conta legada (entra no pool sem mover) |
+| `ACCOUNTS_DIR` | `data/accounts` | Pool de contas: metadados + sessão por conta (0700/0600, tratar como senha) |
 | `MUSIC_CACHE_DIR` | `data/cache` | Cache de arquivos baixados |
+| `IDLE_LEAVE_SECONDS` | `60` | Tempo na call após a fila esvaziar antes de sair e liberar a conta; `0` sai na hora, negativo volta ao padrão. Pausado não conta; `/stop` sai na hora |
 | `CACHE_MAX_MB` | `500` | Teto do cache de áudios (MB); passando do teto, apaga as menos tocadas recentemente até ~metade. `0` desliga a limpeza |
-| `OWNER_ID` | — | ID do dono; libera o `/clean` (limpar cache). Vazio = comando desligado/silencioso |
+| `OWNER_ID` | — | ID do dono; libera `/clean` e o painel `/admin`. Vazio = desligados/silenciosos |
 | `OPUS_BITRATE` | `192k` | Bitrate da conversão p/ Opus (quando não é stream-copy) |
 | `DOWNLOAD_WORKERS` | `6` | Workers de download paralelo da TypeTube (chunks de 1 MiB) |
 
@@ -120,7 +125,7 @@ bot.exemplo.com {
 }
 ```
 
-Depois é só subir com `MODE=webhook APP_URL=https://bot.exemplo.com ./musicbot`. Sem `MODE` (ou `MODE=polling`), o comportamento atual é mantido.
+Depois é só subir com `MODE=webhook APP_URL=https://bot.exemplo.com ./musicbot`. Sem `MODE` (ou `MODE=polling`), os updates vêm por polling; se `APP_URL` estiver definido, o servidor HTTP sobe mesmo assim só para o painel admin (`/admin` + `/api/admin/*`).
 
 ## Motor NTgCalls (join rápido)
 

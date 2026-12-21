@@ -339,6 +339,14 @@ func (s *ntgSession) Leave(ctx context.Context, ref player.ChatRef) error {
 // PublishEnabled: NTgCalls always publishes files (external frames).
 func (s *ntgSession) PublishEnabled() bool { return true }
 
+// Close releases the native engine. The accounts pool closes each
+// account's voice session on removal/shutdown; a closed session must
+// not join again.
+func (s *ntgSession) Close() error {
+	s.engine.Close()
+	return nil
+}
+
 const (
 	ntgSampleRate = 48000
 	ntgChannels   = 2

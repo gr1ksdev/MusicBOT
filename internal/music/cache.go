@@ -207,6 +207,26 @@ func (s *Service) touchCacheFile(path string) {
 	}
 }
 
+// CacheStatus reports managed-cache usage for the admin panel:
+// bytes used, cap in bytes (0 = eviction disabled) and file count.
+// Only bot-managed audio files count, same rule as eviction/clean.
+func (s *Service) CacheStatus() (usedBytes, capBytes int64, files int) {
+	entries, err := os.ReadDir(s.cacheDir)
+	if err != nil {
+		return 0, s.cacheMaxBytes, 0
+	}
+	for _, e := range entries {
+		if e.IsDir() || !managedCacheFile.MatchString(e.Name()) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.Size() > 0 {
+			usedBytes += info.Size()
+			files++
+		}
+	}
+	return usedBytes, s.cacheMaxBytes, files
+}
+
 // CleanCache deletes the whole managed audio cache (owner /clean),
 // preserving only files in use right now: playing, next/prefetching
 // and downloads in flight. Queue, session and config are untouched.

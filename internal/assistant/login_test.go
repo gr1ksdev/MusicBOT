@@ -19,7 +19,7 @@ type fakeIO struct {
 	out       strings.Builder
 }
 
-func (f *fakeIO) prompt(string) (string, error) {
+func (f *fakeIO) Prompt(string) (string, error) {
 	if len(f.codes) == 0 {
 		return "", errors.New("no more code inputs")
 	}
@@ -28,7 +28,7 @@ func (f *fakeIO) prompt(string) (string, error) {
 	return v, nil
 }
 
-func (f *fakeIO) password(string) (string, error) {
+func (f *fakeIO) Password(string) (string, error) {
 	if len(f.passwords) == 0 {
 		return "", errors.New("no more password inputs")
 	}
@@ -37,7 +37,7 @@ func (f *fakeIO) password(string) (string, error) {
 	return v, nil
 }
 
-func (f *fakeIO) printf(format string, args ...any) {
+func (f *fakeIO) Printf(format string, args ...any) {
 	f.out.WriteString(format + "\n")
 	_ = args
 }
@@ -90,7 +90,7 @@ func TestDriveAuthSessionPhoneCodeAnd2FAWithRetries(t *testing.T) {
 	}
 	sess := &fakeAuthSession{}
 
-	if err := driveAuthSession(context.Background(), sess, io); err != nil {
+	if err := driveAuthSession(context.Background(), sess, io, nil); err != nil {
 		t.Fatalf("driveAuthSession: %v", err)
 	}
 	out := io.out.String()
@@ -112,7 +112,7 @@ func TestDriveAuthSessionUnregisteredNumber(t *testing.T) {
 	io := &fakeIO{}
 	sess := &fakeAuthSession{startState: auth.WaitRegistration{}}
 
-	err := driveAuthSession(context.Background(), sess, io)
+	err := driveAuthSession(context.Background(), sess, io, nil)
 	if err == nil || !strings.Contains(err.Error(), "not registered") {
 		t.Fatalf("expected not-registered error, got %v", err)
 	}

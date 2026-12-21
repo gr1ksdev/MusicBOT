@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,12 @@ var (
 	ErrBusy         = player.ErrVoiceBusy
 	ErrNotConnected = errors.New("assistant account is not connected")
 	ErrChatNotFound = errors.New("chat not found in assistant dialogs (assistant must join the group first)")
+	// ErrNeedsLogin is returned by Run when the session is not
+	// authorized and terminal login is disabled with no custom
+	// LoginIO: the account must be logged in through the admin
+	// panel (pool login flow) instead of a terminal prompt. No
+	// login code is sent in this path.
+	ErrNeedsLogin = errors.New("conta assistente precisa de login pelo painel (login pelo terminal desativado)")
 )
 
 // ---------------- Dry-run session (development without credentials) ----------------
@@ -99,6 +106,26 @@ const (
 	ModeRTMP   = "rtmp"   // ffmpeg publishes via RTMP stream key; everyone else listens
 )
 
+// LoginIO abstracts the interactive login prompts (phone, code, 2FA)
+// so login can be driven from somewhere other than a terminal — the
+// admin miniapp, through the accounts pool. Implementations receive
+// the code/password the operator typed; they must never log them.
+type LoginIO interface {
+	Prompt(label string) (string, error)
+	Password(label string) (string, error)
+	Printf(format string, args ...any)
+}
+
+// Login steps reported through GotdConfig.OnLoginStep.
+const (
+	LoginStepCode      = "code"       // waiting for the phone login code (hint: where it was sent)
+	LoginStepPassword  = "password"   // waiting for the 2FA password (hint: password hint, may be empty)
+	LoginStepEmail     = "email"      // Telegram asked for an e-mail to bind
+	LoginStepEmailCode = "email_code" // waiting for the e-mail code (hint: masked e-mail pattern)
+	LoginStepDone      = "done"       // authorized
+	LoginStepError     = "error"      // login failed (hint: human-readable reason)
+)
+
 type GotdConfig struct {
 	AppID       int
 	AppHash     string
@@ -111,6 +138,21 @@ type GotdConfig struct {
 	// FFmpegPath/FFprobePath are used by the RTMP publisher (and probing).
 	FFmpegPath  string
 	FFprobePath string
+	// LoginIO, when set, drives the login prompts instead of the
+	// terminal (admin miniapp login). Codes/passwords passing
+	// through it are never logged by this package.
+	LoginIO LoginIO
+	// OnLoginStep, when set, is called as the login flow advances
+	// (LoginStep* values; hint carries the 2FA hint / code
+	// destination / error reason, never a code or password).
+	OnLoginStep func(step, hint string)
+	// DisableTerminalLogin forbids prompting on the terminal: with
+	// no LoginIO set, an unauthorized session fails Run with
+	// ErrNeedsLogin instead of sending a code and waiting for
+	// terminal input. Pool accounts set this so a revoked/expired
+	// session surfaces as needs_login instead of hanging a prompt
+	// nobody can answer.
+	DisableTerminalLogin bool
 }
 
 // GotdSession is a player.VoiceSession backed by one MTProto user account.
@@ -119,7 +161,11 @@ type GotdSession struct {
 	groupCall   *calls.GroupCall
 	logger      *slog.Logger
 	phone       string
-	loginIO     loginIO
+	loginIO     LoginIO
+	customIO    bool // LoginIO came from config (not the terminal)
+	disableTerm bool
+	onLoginStep func(step, hint string)
+	sessionFile string
 	mode        string
 	ffmpegPath  string
 	ffprobePath string
@@ -159,6 +205,16 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The session file is a full account credential: keep its
+	// directory private and the file 0600. gotd's FileStorage writes
+	// 0600 but does not chmod a pre-existing file, so tighten it
+	// here (and again after login, in Run).
+	if dir := filepath.Dir(cfg.SessionFile); dir != "." && dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("criar diretório da sessão: %w", err)
+		}
+	}
+	chmodSessionFile(cfg.SessionFile)
 
 	dispatcher := tg.NewUpdateDispatcher()
 
@@ -192,12 +248,20 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 	if ffprobePath == "" {
 		ffprobePath = "ffprobe"
 	}
+	loginIO := cfg.LoginIO
+	if loginIO == nil {
+		loginIO = newTerminalLoginIO()
+	}
 	return &GotdSession{
 		client:      client,
 		groupCall:   gc,
 		logger:      logger,
 		phone:       normalizePhone(cfg.Phone),
-		loginIO:     newTerminalLoginIO(),
+		loginIO:     loginIO,
+		customIO:    cfg.LoginIO != nil,
+		disableTerm: cfg.DisableTerminalLogin,
+		onLoginStep: cfg.OnLoginStep,
+		sessionFile: cfg.SessionFile,
 		mode:        mode,
 		ffmpegPath:  ffmpegPath,
 		ffprobePath: ffprobePath,
@@ -205,10 +269,29 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 	}, nil
 }
 
+// chmodSessionFile tightens a session file to 0600 when it exists.
+// Best-effort: a missing file (first login) is not an error.
+func chmodSessionFile(path string) {
+	if path == "" {
+		return
+	}
+	if _, err := os.Stat(path); err == nil {
+		_ = os.Chmod(path, 0o600)
+	}
+}
+
 // Run connects, logs in if needed (phone + code + 2FA on first run) and
-// blocks until ctx is cancelled. It must be called in its own goroutine.
+// blocks until ctx is cancelled. It must be called in its own goroutine,
+// exactly once per GotdSession.
 func (s *GotdSession) Run(ctx context.Context) error {
-	defer s.finishReady()
+	defer func() {
+		// Ready must drop when Run exits for any reason (cancel,
+		// revoked session, login failure): a stale true would make
+		// the pool hand out a dead account.
+		s.ready.set(false)
+		chmodSessionFile(s.sessionFile)
+		s.finishReady()
+	}()
 
 	err := s.client.Run(ctx, func(ctx context.Context) error {
 		if err := s.ensureAuthorized(ctx); err != nil {
@@ -218,6 +301,7 @@ func (s *GotdSession) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("self: %w", err)
 		}
+		chmodSessionFile(s.sessionFile)
 		s.mu.Lock()
 		s.self = self
 		s.mu.Unlock()
@@ -226,9 +310,35 @@ func (s *GotdSession) Run(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	})
+	s.mu.Lock()
 	s.runErr = err
+	s.mu.Unlock()
 	return err
 }
+
+// Self returns a copy of the logged-in user, or nil before the first
+// successful authorization. It stays available after Run exits (the
+// pool uses it for account metadata); check Ready for liveness.
+func (s *GotdSession) Self() *tg.User {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.self == nil {
+		return nil
+	}
+	cp := *s.self
+	return &cp
+}
+
+// RunError returns the error Run finished with, or nil while it is
+// still running (or after a clean shutdown).
+func (s *GotdSession) RunError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runErr
+}
+
+// Done is closed when Run returns. RunError is set before it closes.
+func (s *GotdSession) Done() <-chan struct{} { return s.readyCh }
 
 func (s *GotdSession) finishReady() {
 	s.readyOnce.Do(func() { close(s.readyCh) })
@@ -242,22 +352,31 @@ func (s *GotdSession) ensureAuthorized(ctx context.Context) error {
 	if status.Authorized {
 		return nil
 	}
+	if s.disableTerm && !s.customIO {
+		// Never send a login code nobody can answer: the pool
+		// marks the account needs_login and the operator logs in
+		// through the panel.
+		if s.onLoginStep != nil {
+			s.onLoginStep(LoginStepError, ErrNeedsLogin.Error())
+		}
+		return ErrNeedsLogin
+	}
 
 	phone := strings.TrimSpace(s.phone)
 	if phone != "" {
 		if !validPhone(phone) {
-			return fmt.Errorf("TELEGRAM_ASSISTANT_PHONE inválido: %q (use o formato internacional, ex.: +5511999999999)", phone)
+			return fmt.Errorf("TELEGRAM_ASSISTANT_PHONE inválido: %s (use o formato internacional, ex.: +5511999999999)", maskPhone(phone))
 		}
 	} else {
 		s.logger.Warn("assistant session not authorized; phone login required")
 		for attempts := 0; attempts < 5 && phone == ""; attempts++ {
-			entered, perr := s.loginIO.prompt("Assistant phone number (international, e.g. +5511999999999): ")
+			entered, perr := s.loginIO.Prompt("Assistant phone number (international, e.g. +5511999999999): ")
 			if perr != nil {
 				return fmt.Errorf("prompt phone: %w (set TELEGRAM_ASSISTANT_PHONE in .env or run interactively)", perr)
 			}
 			phone = normalizePhone(entered)
 			if phone != "" && !validPhone(phone) {
-				s.loginIO.printf("Invalid phone number %q, try again.\n", entered)
+				s.loginIO.Printf("Invalid phone number, try again.\n")
 				phone = ""
 			}
 		}
@@ -266,9 +385,9 @@ func (s *GotdSession) ensureAuthorized(ctx context.Context) error {
 		return fmt.Errorf("phone number is required for assistant login (set TELEGRAM_ASSISTANT_PHONE or run interactively)")
 	}
 
-	s.loginIO.printf("Sending login code to %s ...\n", maskPhone(phone))
+	s.loginIO.Printf("Sending login code to %s ...\n", maskPhone(phone))
 	sess := auth.NewSession(s.client.Auth(), phone, auth.SessionOptions{})
-	return driveAuthSession(ctx, sess, s.loginIO)
+	return driveAuthSession(ctx, sess, s.loginIO, s.onLoginStep)
 }
 
 // authSession is the subset of *auth.Session used by driveAuthSession.
@@ -281,31 +400,34 @@ type authSession interface {
 	EmailCode(ctx context.Context, code string) (auth.State, error)
 }
 
-// loginIO abstracts terminal prompts so the auth flow is testable.
-type loginIO interface {
-	prompt(label string) (string, error)
-	password(label string) (string, error)
-	printf(format string, args ...any)
-}
-
 // driveAuthSession walks an auth.Session through phone-code, e-mail-code
 // (when the server asks for it) and 2FA password states, retrying on wrong
-// codes/passwords. It returns when the session is Ready.
-func driveAuthSession(ctx context.Context, sess authSession, io loginIO) error {
+// codes/passwords. It returns when the session is Ready. onStep (may be
+// nil) observes the flow for the admin panel; codes and passwords are
+// never passed to it or logged.
+func driveAuthSession(ctx context.Context, sess authSession, io LoginIO, onStep func(step, hint string)) error {
+	step := func(name, hint string) {
+		if onStep != nil {
+			onStep(name, hint)
+		}
+	}
 	state, err := sess.Start(ctx)
 	if err != nil {
+		step(LoginStepError, err.Error())
 		return fmt.Errorf("send login code: %w", err)
 	}
 
 	for attempts := 0; attempts < 100; attempts++ {
 		switch st := state.(type) {
 		case auth.Ready:
-			io.printf("Assistant login OK.\n")
+			step(LoginStepDone, "")
+			io.Printf("Assistant login OK.\n")
 			return nil
 
 		case auth.WaitCode:
-			io.printf("Code sent (%s).%s\n", describeSentCodeType(st.Type), resendHint(st))
-			code, err := io.prompt("Enter the code (or 'resend'): ")
+			step(LoginStepCode, describeSentCodeType(st.Type))
+			io.Printf("Code sent (%s).%s\n", describeSentCodeType(st.Type), resendHint(st))
+			code, err := io.Prompt("Enter the code (or 'resend'): ")
 			if err != nil {
 				return fmt.Errorf("prompt code: %w", err)
 			}
@@ -315,9 +437,9 @@ func driveAuthSession(ctx context.Context, sess authSession, io loginIO) error {
 				state = next
 				if rerr != nil {
 					if errors.Is(rerr, auth.ErrCannotResend) {
-						io.printf("Cannot resend yet (wait for the timeout or check your Telegram app).\n")
+						io.Printf("Cannot resend yet (wait for the timeout or check your Telegram app).\n")
 					} else {
-						io.printf("Resend failed: %v\n", rerr)
+						io.Printf("Resend failed: %v\n", rerr)
 					}
 				}
 				continue
@@ -329,24 +451,25 @@ func driveAuthSession(ctx context.Context, sess authSession, io loginIO) error {
 			state = next
 			if cerr != nil {
 				if tgerr.Is(cerr, "PHONE_CODE_INVALID") {
-					io.printf("Wrong code, try again.\n")
+					io.Printf("Wrong code, try again.\n")
 				} else if tgerr.Is(cerr, "PHONE_CODE_EXPIRED") {
-					io.printf("Code expired — type 'resend' to get a new one.\n")
+					io.Printf("Code expired — type 'resend' to get a new one.\n")
 				} else if wait, ok := tgerr.AsFloodWait(cerr); ok {
-					io.printf("Telegram asked to wait %s before trying again.\n", wait)
+					io.Printf("Telegram asked to wait %s before trying again.\n", wait)
 				} else {
-					io.printf("Code error: %v\n", cerr)
+					io.Printf("Code error: %v\n", cerr)
 				}
 				continue
 			}
 
 		case auth.WaitPassword:
+			step(LoginStepPassword, st.Hint)
 			if st.Hint != "" {
-				io.printf("Two-step verification password required (hint: %s).\n", st.Hint)
+				io.Printf("Two-step verification password required (hint: %s).\n", st.Hint)
 			} else {
-				io.printf("Two-step verification password required.\n")
+				io.Printf("Two-step verification password required.\n")
 			}
-			pwd, err := io.password("2FA password: ")
+			pwd, err := io.Password("2FA password: ")
 			if err != nil {
 				return fmt.Errorf("prompt 2FA password: %w", err)
 			}
@@ -354,48 +477,58 @@ func driveAuthSession(ctx context.Context, sess authSession, io loginIO) error {
 			state = next
 			if perr != nil {
 				if errors.Is(perr, auth.ErrPasswordInvalid) {
-					io.printf("Wrong 2FA password, try again.\n")
+					io.Printf("Wrong 2FA password, try again.\n")
 				} else {
-					io.printf("2FA error: %v\n", perr)
+					io.Printf("2FA error: %v\n", perr)
 				}
 				continue
 			}
 
 		case auth.WaitEmailAddress:
-			email, err := io.prompt("Telegram asked for an e-mail to bind before sign-in. E-mail: ")
+			step(LoginStepEmail, "")
+			email, err := io.Prompt("Telegram asked for an e-mail to bind before sign-in. E-mail: ")
 			if err != nil {
 				return fmt.Errorf("prompt e-mail: %w", err)
 			}
 			next, eerr := sess.SetEmail(ctx, strings.TrimSpace(email))
 			state = next
 			if eerr != nil {
-				io.printf("E-mail error: %v\n", eerr)
+				io.Printf("E-mail error: %v\n", eerr)
 				continue
 			}
 
 		case auth.WaitEmailCode:
-			code, err := io.prompt(fmt.Sprintf("Enter the e-mail code sent to %s: ", st.Pattern))
+			step(LoginStepEmailCode, st.Pattern)
+			code, err := io.Prompt(fmt.Sprintf("Enter the e-mail code sent to %s: ", st.Pattern))
 			if err != nil {
 				return fmt.Errorf("prompt e-mail code: %w", err)
 			}
 			next, eerr := sess.EmailCode(ctx, strings.TrimSpace(code))
 			state = next
 			if eerr != nil {
-				io.printf("E-mail code error: %v\n", eerr)
+				io.Printf("E-mail code error: %v\n", eerr)
 				continue
 			}
 
 		case auth.WaitRegistration:
-			return fmt.Errorf("phone number is not registered on Telegram (sign-up/registration is intentionally not automated); register the assistant account in the Telegram app first")
+			err := fmt.Errorf("phone number is not registered on Telegram (sign-up/registration is intentionally not automated); register the assistant account in the Telegram app first")
+			step(LoginStepError, err.Error())
+			return err
 
 		case auth.WaitPayment:
-			return fmt.Errorf("Telegram requires payment for this login code (paid code); sign in with the Telegram app instead")
+			err := fmt.Errorf("Telegram requires payment for this login code (paid code); sign in with the Telegram app instead")
+			step(LoginStepError, err.Error())
+			return err
 
 		default:
-			return fmt.Errorf("unexpected auth state %T", state)
+			err := fmt.Errorf("unexpected auth state %T", state)
+			step(LoginStepError, err.Error())
+			return err
 		}
 	}
-	return fmt.Errorf("too many login attempts")
+	err = fmt.Errorf("too many login attempts")
+	step(LoginStepError, err.Error())
+	return err
 }
 
 func describeSentCodeType(t tg.AuthSentCodeTypeClass) string {
@@ -427,6 +560,15 @@ func resendHint(st auth.WaitCode) string {
 	}
 	return ""
 }
+
+// NormalizePhone removes spaces/hyphens commonly typed by humans.
+func NormalizePhone(s string) string { return normalizePhone(s) }
+
+// ValidPhone reports whether s is a plausible international number.
+func ValidPhone(s string) bool { return validPhone(s) }
+
+// MaskPhone renders a phone safe for logs/UI (prefix + last 2 digits).
+func MaskPhone(phone string) string { return maskPhone(phone) }
 
 // normalizePhone removes spaces/hyphens commonly typed by humans.
 func normalizePhone(s string) string {
@@ -479,11 +621,11 @@ func newTerminalLoginIO() *terminalLoginIO {
 	}
 }
 
-func (t *terminalLoginIO) printf(format string, args ...any) {
+func (t *terminalLoginIO) Printf(format string, args ...any) {
 	fmt.Fprintf(t.out, format, args...)
 }
 
-func (t *terminalLoginIO) prompt(label string) (string, error) {
+func (t *terminalLoginIO) Prompt(label string) (string, error) {
 	fmt.Fprint(t.out, label)
 	line, err := t.reader.ReadString('\n')
 	if err != nil && strings.TrimSpace(line) == "" {
@@ -492,7 +634,7 @@ func (t *terminalLoginIO) prompt(label string) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
-func (t *terminalLoginIO) password(label string) (string, error) {
+func (t *terminalLoginIO) Password(label string) (string, error) {
 	fmt.Fprint(t.out, label)
 	if t.isTerm {
 		b, err := term.ReadPassword(t.fd)
@@ -670,8 +812,8 @@ func (s *GotdSession) waitReady(ctx context.Context) error {
 		if s.ready.get() {
 			return nil
 		}
-		if s.runErr != nil {
-			return fmt.Errorf("%w: %v", ErrNotConnected, s.runErr)
+		if err := s.RunError(); err != nil {
+			return fmt.Errorf("%w: %v", ErrNotConnected, err)
 		}
 		return ErrNotConnected
 	case <-ctx.Done():

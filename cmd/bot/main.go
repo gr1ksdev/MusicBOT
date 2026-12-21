@@ -12,9 +12,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,6 +28,8 @@ import (
 	"github.com/PaulSonOfLars/gotgbot/v2/ext"
 	typetube "github.com/playeon/TypeTube-Go"
 
+	"musicbot/internal/accounts"
+	"musicbot/internal/admin"
 	"musicbot/internal/assistant"
 	botpkg "musicbot/internal/bot"
 	"musicbot/internal/config"
@@ -121,6 +125,12 @@ func runCheck(cfg *config.Config, logger *slog.Logger) int {
 		report(true, "FallenAPI configurada como provedor principal (base=%s timeout=%dms; chave não exibida)", cfg.FallenAPIURL, cfg.FallenTimeoutMs)
 	}
 
+	if cfg.AppURL != "" && cfg.OwnerID != 0 {
+		report(true, "painel admin (miniapp) em %s/admin (só OWNER_ID)", cfg.AppURL)
+	} else {
+		fmt.Println("WARN painel admin desligado: defina APP_URL (HTTPS público) e OWNER_ID para usar /admin")
+	}
+
 	// Local tools.
 	if path, err := exec.LookPath(cfg.FFmpegPath); err != nil {
 		report(false, "ffmpeg não encontrado (FFMPEG_PATH=%q): %v", cfg.FFmpegPath, err)
@@ -192,10 +202,12 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	producer := stream.NewFFmpegProducer(cfg.FFmpegPath, cfg.FFprobePath, cfg.OpusBitrate)
 	silence := stream.SilenceFrame(context.Background(), cfg.FFmpegPath)
 
-	assistantCtx, cancelAssistant := context.WithCancel(context.Background())
+	_, cancelAssistant := context.WithCancel(context.Background())
 	defer cancelAssistant()
 
 	var voice player.VoiceSession
+	var voicePool player.VoicePool
+	var pool *accounts.Pool
 	if cfg.AssistantMode == "dryrun" {
 		voice = assistant.NewDryRun(logger)
 		logger.Warn("assistant em modo dryrun: comandos/fila/download funcionam, mas nada será ouvido no voice chat")
@@ -204,35 +216,36 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		if cfg.AssistantMode == "rtmp" {
 			playbackMode = assistant.ModeRTMP
 		}
-		gotdSession, err := assistant.NewGotd(assistant.GotdConfig{
-			AppID:       cfg.TelegramAppID,
-			AppHash:     cfg.TelegramAppHash,
-			SessionFile: cfg.AssistantSession,
-			Phone:       cfg.AssistantPhone,
-			Mode:        playbackMode,
-			FFmpegPath:  cfg.FFmpegPath,
-			FFprobePath: cfg.FFprobePath,
-		}, logger)
+		// Pool of assistant accounts: each group takes a free account
+		// (one call per account, several groups at once). The legacy
+		// .env account (ASSISTANT_SESSION_FILE/PHONE) is migrated into
+		// the pool in place; more accounts are added/removed from the
+		// owner admin miniapp (/admin). VOICE_ENGINE picks who
+		// negotiates/transmits each call: gotd (pion, pure Go,
+		// default) or ntgcalls (native, CGO build tag); accounts stay
+		// gotd either way and a misconfigured engine fails fast.
+		var err error
+		pool, err = accounts.NewPool(accounts.Config{
+			Dir:               cfg.AccountsDir,
+			AppID:             cfg.TelegramAppID,
+			AppHash:           cfg.TelegramAppHash,
+			Mode:              playbackMode,
+			VoiceEngine:       cfg.VoiceEngine,
+			FFmpegPath:        cfg.FFmpegPath,
+			FFprobePath:       cfg.FFprobePath,
+			LegacySessionFile: cfg.AssistantSession,
+			LegacyPhone:       cfg.AssistantPhone,
+			Logger:            logger,
+		})
 		if err != nil {
 			return err
 		}
-		// VOICE_ENGINE picks who negotiates/transmits the call: gotd
-		// (pion, pure Go, default) or ntgcalls (native, CGO build tag).
-		// The assistant account stays gotd either way. A misconfigured
-		// engine fails fast here instead of silently falling back.
-		voice, err = assistant.NewVoiceSession(gotdSession, cfg.VoiceEngine, logger)
-		if err != nil {
-			return err
-		}
-		logger.Info("voice engine selecionado", "engine", cfg.VoiceEngine)
+		defer pool.Shutdown()
+		voicePool = pool
+		logger.Info("voice engine selecionado", "engine", cfg.VoiceEngine, "accounts_dir", cfg.AccountsDir)
 		// The FallenAPI cdnurl usually points at a Telegram channel
-		// message; the assistant account downloads that media.
-		musicSvc.WithTelegramDownloader(gotdSession)
-		go func() {
-			if err := gotdSession.Run(assistantCtx); err != nil && assistantCtx.Err() == nil {
-				logger.Error("assistant gotd encerrado com erro", "error", err)
-			}
-		}()
+		// message; any ready assistant account downloads that media.
+		musicSvc.WithTelegramDownloader(pool)
 	}
 
 	botClient, err := gotgbot.NewBot(cfg.TelegramBotToken, nil)
@@ -242,11 +255,13 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 
 	var botSvc *botpkg.Service
 	players := player.NewManager(player.Options{
-		Preparer: musicSvc,
-		Voice:    voice,
-		Producer: producerAdapter{p: producer},
-		Logger:   logger,
-		Silence:  silence,
+		IdleTimeout: time.Duration(cfg.IdleLeaveSeconds) * time.Second,
+		Preparer:    musicSvc,
+		Voice:       voice,
+		VoicePool:   voicePool,
+		Producer:    producerAdapter{p: producer},
+		Logger:      logger,
+		Silence:     silence,
 		OnUpdate: func(snap player.Snapshot) {
 			if botSvc != nil {
 				botSvc.OnSnapshot(snap)
@@ -258,7 +273,8 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	musicSvc.WithProtectedPaths(players.ProtectedCachePaths)
 	musicSvc.CleanupCacheAsync() // startup pass, off the play path
 	botSvc = botpkg.New(botClient, players, logger, cfg.CacheDir, cfg.FFmpegPath).
-		WithOwnerClean(cfg.OwnerID, musicSvc.CleanCache)
+		WithOwnerClean(cfg.OwnerID, musicSvc.CleanCache).
+		WithAdminApp(cfg.OwnerID, cfg.AppURL)
 
 	dispatcher := ext.NewDispatcher(&ext.DispatcherOpts{
 		Error: func(b *gotgbot.Bot, ctx *ext.Context, err error) ext.DispatcherAction {
@@ -271,6 +287,86 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	botSvc.Register(dispatcher)
 	updater := ext.NewUpdater(dispatcher, &ext.UpdaterOpts{Logger: logger})
 
+	// One HTTP server for everything public: the Telegram webhook
+	// (webhook mode) and the owner admin miniapp (/admin +
+	// /api/admin/*, whenever APP_URL is set — including polling
+	// mode, where the server exists only for the miniapp). APP_URL
+	// is the public HTTPS base behind the proxy/tunnel; PORT is the
+	// internal listen port.
+	var httpServer *http.Server
+	if cfg.Mode == "webhook" || cfg.AppURL != "" {
+		mux := http.NewServeMux()
+		if cfg.AppURL != "" {
+			adminHandler := admin.New(admin.Config{
+				BotToken: cfg.TelegramBotToken,
+				OwnerID:  cfg.OwnerID,
+				Accounts: adminAccounts{pool: pool},
+				Cache:    adminCache{svc: musicSvc},
+				Calls:    adminCalls{players: players},
+				Logger:   logger,
+			})
+			mux.Handle("/admin", adminHandler)
+			mux.Handle("/admin/", adminHandler)
+			mux.Handle("/api/admin/", adminHandler)
+			if cfg.OwnerID == 0 {
+				logger.Warn("painel admin servido mas OWNER_ID vazio: API nega todo mundo; defina OWNER_ID no .env")
+			} else {
+				logger.Info("painel admin (miniapp) ativo", "url", cfg.AppURL+"/admin")
+			}
+		}
+		if cfg.Mode == "webhook" {
+			secret, serr := config.GenerateWebhookSecret()
+			if serr != nil {
+				return serr
+			}
+			webhookPath := "/telegram/webhook"
+			if err := updater.AddWebhook(botClient, webhookPath, &ext.AddWebhookOpts{SecretToken: secret}); err != nil {
+				return fmt.Errorf("preparar webhook: %w", err)
+			}
+			mux.Handle(webhookPath, updater.GetHandlerFunc(""))
+			httpServer = &http.Server{
+				Addr:              fmt.Sprintf(":%d", cfg.Port),
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Error("servidor HTTP encerrado com erro", "error", err)
+				}
+			}()
+			if err := updater.SetAllBotWebhooks(cfg.AppURL, &gotgbot.SetWebhookOpts{
+				SecretToken:        secret,
+				DropPendingUpdates: true,
+				MaxConnections:     40,
+				AllowedUpdates:     []string{"message", "callback_query"},
+			}); err != nil {
+				_ = httpServer.Close()
+				_ = updater.Stop()
+				return fmt.Errorf("registrar webhook: %w", err)
+			}
+			logger.Info("music bot iniciado (webhook)", "bot", botClient.Username, "webhook_url", cfg.AppURL+webhookPath, "port", cfg.Port, "assistant_mode", cfg.AssistantMode, "typetube_transport", cfg.TypeTubeTransport)
+		} else {
+			httpServer = &http.Server{
+				Addr:              fmt.Sprintf(":%d", cfg.Port),
+				Handler:           mux,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					logger.Error("servidor HTTP (admin) encerrado com erro", "error", err)
+				}
+			}()
+			logger.Info("servidor do painel admin ativo (polling)", "port", cfg.Port, "admin_url", cfg.AppURL+"/admin")
+		}
+	}
+	if httpServer != nil {
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(shutdownCtx)
+		}()
+	}
+
 	// Graceful-ish shutdown on SIGINT/SIGTERM.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -279,34 +375,14 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		logger.Info("sinal recebido, encerrando...", "signal", sig.String())
 		players.Shutdown()
 		cancelAssistant()
+		if httpServer != nil {
+			_ = httpServer.Close()
+		}
 		time.Sleep(200 * time.Millisecond)
 		_ = updater.Stop()
 	}()
 
-	if cfg.Mode == "webhook" {
-		secret, serr := config.GenerateWebhookSecret()
-		if serr != nil {
-			return serr
-		}
-		webhookPath := "/telegram/webhook"
-		if err := updater.StartWebhook(botClient, webhookPath, ext.WebhookOpts{
-			ListenAddr:        fmt.Sprintf(":%d", cfg.Port),
-			SecretToken:       secret,
-			ReadHeaderTimeout: 10 * time.Second,
-		}); err != nil {
-			return fmt.Errorf("start webhook server: %w", err)
-		}
-		if err := updater.SetAllBotWebhooks(cfg.AppURL, &gotgbot.SetWebhookOpts{
-			SecretToken:        secret,
-			DropPendingUpdates: true,
-			MaxConnections:     40,
-			AllowedUpdates:     []string{"message", "callback_query"},
-		}); err != nil {
-			_ = updater.Stop()
-			return fmt.Errorf("registrar webhook: %w", err)
-		}
-		logger.Info("music bot iniciado (webhook)", "bot", botClient.Username, "webhook_url", cfg.AppURL+webhookPath, "port", cfg.Port, "assistant_mode", cfg.AssistantMode, "typetube_transport", cfg.TypeTubeTransport)
-	} else {
+	if cfg.Mode != "webhook" {
 		err = updater.StartPolling(botClient, &ext.PollingOpts{
 			DropPendingUpdates: true,
 			GetUpdatesOpts: &gotgbot.GetUpdatesOpts{

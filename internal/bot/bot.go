@@ -35,6 +35,11 @@ type panelState struct {
 	hasPhoto    bool
 	photoFileID string
 	thumbKey    string // cache key / URL identifying the shown thumbnail
+	// trackKey identifies the track this message was SENT for (see
+	// trackKeyOf). A different track reaching Playing/Paused means
+	// a fresh player message at the end of the chat (old one
+	// deleted) instead of editing this one in place.
+	trackKey    string
 	nextAllowed time.Time
 }
 
@@ -55,10 +60,13 @@ type Service struct {
 	thumbDir   string
 	ffmpegPath string
 
-	// ownerID gates /clean (0 = unset, command silent for everyone);
-	// cacheCleaner wipes the audio cache preserving in-use files.
+	// ownerID gates /clean and /admin (0 = unset, commands silent
+	// for everyone); cacheCleaner wipes the audio cache preserving
+	// in-use files; appURL is the public HTTPS base (APP_URL) the
+	// /admin Mini App button points into (appURL + "/admin").
 	ownerID      int64
 	cacheCleaner func() (deleted int, freedBytes int64, preserved int)
+	appURL       string
 	httpClient   *http.Client
 
 	// richSender/richEditor/richDeleter override the rich message
@@ -132,6 +140,7 @@ func (s *Service) Register(dispatcher *ext.Dispatcher) {
 	dispatcher.AddHandler(handlers.NewCommand("seek", s.handleSeek))
 	dispatcher.AddHandler(handlers.NewCommand("richplayer", s.handleRichPlayer))
 	dispatcher.AddHandler(handlers.NewCommand("clean", s.handleClean))
+	dispatcher.AddHandler(handlers.NewCommand("admin", s.handleAdmin))
 	dispatcher.AddHandler(handlers.NewCallback(callbackquery.Prefix("controls "), s.handleCallback))
 }
 
@@ -848,6 +857,7 @@ func (s *Service) deleteClassicPanel(chatID int64) {
 		p.hasPhoto = false
 		p.photoFileID = ""
 		p.thumbKey = ""
+		p.trackKey = ""
 		p.nextAllowed = time.Time{}
 	}
 	s.mu.Unlock()
@@ -884,7 +894,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 	view := "player"
 	var pMessageID int64
 	var pGen int64
-	var pSig, pThumbKey, pPhotoFileID string
+	var pSig, pThumbKey, pPhotoFileID, pTrackKey string
 	var pHasPhoto bool
 	var pNextAllowed time.Time
 	if panel != nil {
@@ -897,6 +907,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 		pHasPhoto = panel.hasPhoto
 		pThumbKey = panel.thumbKey
 		pPhotoFileID = panel.photoFileID
+		pTrackKey = panel.trackKey
 		pNextAllowed = panel.nextAllowed
 	}
 	gen := snap.Generation
@@ -929,13 +940,40 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 		// stored signature was not updated.
 		return
 	}
+	if pMessageID != 0 && trackChanged(pTrackKey, snap) {
+		// New track playing: the player goes out as a NEW message
+		// at the end of the chat and the previous one is deleted,
+		// instead of editing a message buried up in the history
+		// (same semantics as the rich player; loop restarts and
+		// pause/seek/queue edits never land here — see
+		// trackChanged). Clearing the tracked ID before sending
+		// makes a failed send retry as a fresh send on the next
+		// render/tick, gated by the flood backoff the send sets.
+		_, _ = s.bot.DeleteMessage(snap.ChatID, pMessageID, nil)
+		s.mu.Lock()
+		if p := s.panels[snap.ChatID]; p != nil && p.messageID == pMessageID {
+			p.messageID = 0
+		}
+		s.mu.Unlock()
+		pMessageID = 0
+	}
 	if pMessageID != 0 && pGen == gen && !force && pSig == sig {
 		return
 	}
 
 	markup := s.panelKeyboard(snap, gen, view)
 
-	updatePanel := func(messageID int64, hasPhoto bool, photoFileID, tk string) {
+	// curKey is the identity of the track now shown; keepKey is
+	// what edits record: the key the message was sent for (so a
+	// preparing next track does not mask the resend when it starts
+	// playing), adopting curKey only when none was recorded yet
+	// (panel created idle/preparing).
+	curKey := trackKeyOf(snap)
+	keepKey := pTrackKey
+	if keepKey == "" {
+		keepKey = curKey
+	}
+	updatePanel := func(messageID int64, hasPhoto bool, photoFileID, tk, trackKey string) {
 		s.mu.Lock()
 		if s.panels[snap.ChatID] == nil {
 			s.panels[snap.ChatID] = &panelState{}
@@ -948,6 +986,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 		p.hasPhoto = hasPhoto
 		p.photoFileID = photoFileID
 		p.thumbKey = tk
+		p.trackKey = trackKey
 		p.nextAllowed = time.Time{}
 		s.mu.Unlock()
 	}
@@ -964,7 +1003,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 			}
 			return false
 		}
-		updatePanel(msg.MessageId, false, "", thumbKey)
+		updatePanel(msg.MessageId, false, "", thumbKey, curKey)
 		return true
 	}
 	sendPhotoPanel := func() bool {
@@ -975,7 +1014,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 				msg, serr := s.bot.SendPhoto(snap.ChatID, gotgbot.InputFileByReader("thumb.jpg", f), opts)
 				_ = f.Close()
 				if serr == nil {
-					updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey)
+					updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey, curKey)
 					return true
 				}
 				if d := parseRetryAfter(serr); d > 0 {
@@ -995,7 +1034,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 			}
 			return false
 		}
-		updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey)
+		updatePanel(msg.MessageId, true, largestPhotoID(msg), thumbKey, curKey)
 		return true
 	}
 
@@ -1026,7 +1065,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 					if fid == "" {
 						fid = pPhotoFileID
 					}
-					updatePanel(pMessageID, true, fid, thumbKey)
+					updatePanel(pMessageID, true, fid, thumbKey, keepKey)
 					handled = true
 				} else if isMessageGone(err) {
 					s.logger.Debug("editMessageMedia failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
@@ -1047,7 +1086,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 					ReplyMarkup: markup,
 				})
 				if err == nil || isNotModified(err) {
-					updatePanel(pMessageID, true, pPhotoFileID, pThumbKey)
+					updatePanel(pMessageID, true, pPhotoFileID, pThumbKey, keepKey)
 					handled = true
 				} else if isMessageGone(err) {
 					s.logger.Debug("editMessageCaption failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
@@ -1071,7 +1110,7 @@ func (s *Service) render(snap player.Snapshot, force bool) {
 				ReplyMarkup: markup,
 			})
 			if err == nil || isNotModified(err) {
-				updatePanel(pMessageID, false, "", thumbKey)
+				updatePanel(pMessageID, false, "", thumbKey, keepKey)
 				handled = true
 			} else if isMessageGone(err) {
 				s.logger.Debug("editMessageText failed (message gone), recreating", "chat_id", snap.ChatID, "error", err)
@@ -1201,10 +1240,10 @@ func progressBar(pos, total time.Duration) string {
 	if total <= 0 {
 		return ""
 	}
-	// 15 cells; the boundary cell is drawn
+	// 12 cells; the boundary cell is drawn
 	// half-painted (◧) while the playhead is inside it, so progress
 	// moves in half-cell steps instead of jumping whole squares.
-	const cells = 15
+	const cells = 12
 	if pos < 0 {
 		pos = 0
 	}
@@ -1229,6 +1268,50 @@ func progressBar(pos, total time.Duration) string {
 	}
 	b.WriteString(strings.Repeat("▱", cells-used))
 	return b.String()
+}
+
+// trackKeyOf identifies the prepared track of a snapshot for
+// player-message resend decisions. Empty while no track is prepared
+// (idle/preparing: the next track's identity is not settled yet, so
+// no resend may fire). CacheKey/FilePath are stable for the whole
+// playback of one prepared track; title+duration is the fallback
+// when neither exists.
+//
+// Loop semantics (deliberate): a loop restart replays the SAME
+// prepared track, so the key does not change and the player is
+// edited in place — never resent. The same applies to the same
+// song queued twice in a row. Only a genuinely different track
+// reaching Playing/Paused resends the player as a new message.
+func trackKeyOf(snap player.Snapshot) string {
+	if snap.Current == nil {
+		return ""
+	}
+	if snap.Current.CacheKey != "" {
+		return "k:" + snap.Current.CacheKey
+	}
+	if snap.Current.FilePath != "" {
+		return "f:" + snap.Current.FilePath
+	}
+	if snap.Current.Title != "" {
+		return "t:" + snap.Current.Title + "|" + snap.Current.Duration.String()
+	}
+	return ""
+}
+
+// trackChanged reports whether snap shows a different track than
+// the one a live player message was sent for (storedKey), already
+// Playing/Paused. Pause/resume/seek/queue/progress of the same
+// track, preparing of the next one and loop restarts all return
+// false: those edit the existing message.
+func trackChanged(storedKey string, snap player.Snapshot) bool {
+	if storedKey == "" {
+		return false
+	}
+	if snap.State != player.StatePlaying && snap.State != player.StatePaused {
+		return false
+	}
+	key := trackKeyOf(snap)
+	return key != "" && key != storedKey
 }
 
 func thumbKeyOf(snap player.Snapshot) string {
@@ -1394,6 +1477,64 @@ func (s *Service) handleClean(b *gotgbot.Bot, ctx *ext.Context) error {
 		return nil // silêncio total pra não-dono / sem OWNER_ID
 	}
 	return s.reply(ctx, text)
+}
+
+// WithAdminApp wires the owner-only /admin command: ownerID from
+// OWNER_ID and appURL from APP_URL (public HTTPS base of the Mini
+// App). Independent of WithOwnerClean — call both, in any order;
+// a zero ownerID here never wipes an owner set by WithOwnerClean.
+func (s *Service) WithAdminApp(ownerID int64, appURL string) *Service {
+	if ownerID != 0 {
+		s.ownerID = ownerID
+	}
+	s.appURL = appURL
+	return s
+}
+
+func (s *Service) handleAdmin(b *gotgbot.Bot, ctx *ext.Context) error {
+	_, userID := requesterName(ctx)
+	text, markup, ok := s.adminCommand(userID)
+	if !ok {
+		return nil // silêncio total pra não-dono / sem OWNER_ID
+	}
+	if ctx.EffectiveMessage == nil {
+		return nil
+	}
+	opts := &gotgbot.SendMessageOpts{}
+	if markup != nil {
+		opts.ReplyMarkup = *markup
+	}
+	if _, err := ctx.EffectiveMessage.Reply(b, text, opts); err != nil {
+		if markup != nil {
+			// Inline web_app buttons are private-chat only in the
+			// Bot API; in a group the send is rejected. Answer
+			// without the button (and without leaking the URL).
+			return s.reply(ctx, text+"\nAbre o /admin no privado com o bot pra usar o botão do painel.")
+		}
+		return err
+	}
+	return nil
+}
+
+// adminCommand is the testable core of /admin: only the owner gets
+// an answer; without APP_URL the owner is told what to configure
+// instead of receiving a dead button.
+func (s *Service) adminCommand(userID int64) (string, *gotgbot.InlineKeyboardMarkup, bool) {
+	if s.ownerID == 0 || userID != s.ownerID {
+		return "", nil, false
+	}
+	base := strings.TrimRight(strings.TrimSpace(s.appURL), "/")
+	if base == "" {
+		return "⚠️ Painel admin não configurado: falta definir APP_URL (URL pública HTTPS do app) no ambiente do bot e reiniciar.", nil, true
+	}
+	markup := &gotgbot.InlineKeyboardMarkup{InlineKeyboard: [][]gotgbot.InlineKeyboardButton{{
+		{
+			Text:   "🛠 Abrir painel admin",
+			WebApp: &gotgbot.WebAppInfo{Url: base + "/admin"},
+			Style:  btnBlue,
+		},
+	}}}
+	return "🛠 Painel admin:", markup, true
 }
 
 // cleanCommand is the testable core of /clean.

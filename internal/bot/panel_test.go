@@ -33,7 +33,7 @@ func TestPanelCaptionClickableTitleAndProgress(t *testing.T) {
 	if !strings.Contains(caption, wantLink) {
 		t.Errorf("caption missing escaped clickable title\nwant substring: %s\ngot:\n%s", wantLink, caption)
 	}
-	if !strings.Contains(caption, strings.Repeat("▰", 7)+"◧"+strings.Repeat("▱", 7)+" 1:40 / 3:20") {
+	if !strings.Contains(caption, strings.Repeat("▰", 6)+strings.Repeat("▱", 6)+" 1:40 / 3:20") {
 		t.Errorf("caption missing progress bar\n%s", caption)
 	}
 	if !strings.Contains(caption, "@a&lt;b&gt;") {

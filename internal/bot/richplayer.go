@@ -17,7 +17,10 @@ import (
 // The rich player is the MAIN player: a Rich Message (Bot API
 // sendRichMessage) created automatically on first playback (or by
 // /richplayer, which re-sends/refreshes it), registered per chat and
-// edited in place (editMessageText with rich_message) in realtime —
+// edited in place (editMessageText with rich_message) in realtime.
+// A new track reaching Playing/Paused resends it as a fresh message
+// at the end of the chat (deleting the previous one); same-track
+// updates — pause, seek, queue, progress, loop restart — edit.
 // cover photo block, heading title, progress bar, requester, the
 // retractable queue inline under it and the five colored controls
 // as reply_markup. The classic panel is only a fallback while no
@@ -42,6 +45,12 @@ type richPanel struct {
 	// track; payloads are built without the photo block for it until
 	// the track (and its supposed cover) changes.
 	noCoverThumb string
+	// trackKey identifies the track this message was SENT for (see
+	// trackKeyOf). When a different track reaches Playing/Paused,
+	// the player is resent as a new message at the end of the chat
+	// and this one is deleted; pause/resume/seek/queue/progress
+	// and loop restarts of the same track edit in place.
+	trackKey string
 }
 
 // richAutoRetryBackoff spaces auto-creation retries after a failed
@@ -79,10 +88,20 @@ func (s *Service) handleRichPlayer(b *gotgbot.Bot, ctx *ext.Context) error {
 // chat's live rich panel, replacing (and deleting) any previous
 // one. If Telegram rejects it and the message carried a cover photo
 // (bad/expired thumbnail URL is the likely cause), it retries once
-// without the photo block.
+// without the photo block. A replacement (track change or manual
+// /richplayer) keeps the previous panel's queue open state; the
+// no-cover degrade does NOT carry over — a new track gets its
+// cover tried again.
 func (s *Service) sendRichPlayer(snap player.Snapshot) error {
-	// New panels start with the queue retracted.
-	msg, markup := richPlayerMessageState(snap, true, false)
+	// First panels start with the queue retracted; replacements
+	// preserve the open state the user left it in.
+	s.richMu.Lock()
+	queueOpen := false
+	if old := s.richPanels[snap.ChatID]; old != nil {
+		queueOpen = old.queueOpen
+	}
+	s.richMu.Unlock()
+	msg, markup := richPlayerMessageState(snap, true, queueOpen)
 	messageID, err := s.richSend(snap.ChatID, msg, markup)
 	failedThumb := ""
 	if err != nil && richHasPhoto(msg) {
@@ -91,13 +110,13 @@ func (s *Service) sendRichPlayer(snap player.Snapshot) error {
 				"chat_id", snap.ChatID, "error", err)
 		}
 		failedThumb = richThumbURL(snap)
-		msg, markup = richPlayerMessageState(snap, false, false)
+		msg, markup = richPlayerMessageState(snap, false, queueOpen)
 		messageID, err = s.richSend(snap.ChatID, msg, markup)
 	}
 	if err != nil {
 		return err
 	}
-	s.registerRichPanel(snap.ChatID, messageID, richSignature(msg, markup))
+	s.registerRichPanel(snap.ChatID, messageID, richSignature(msg, markup), trackKeyOf(snap), queueOpen)
 	if failedThumb != "" {
 		s.richMu.Lock()
 		if p := s.richPanels[snap.ChatID]; p != nil {
@@ -119,7 +138,7 @@ func (s *Service) sendRichPlayer(snap player.Snapshot) error {
 
 // registerRichPanel makes messageID the chat's live rich message,
 // deleting the previous one so only one updates.
-func (s *Service) registerRichPanel(chatID, messageID int64, sig string) {
+func (s *Service) registerRichPanel(chatID, messageID int64, sig, trackKey string, queueOpen bool) {
 	s.richMu.Lock()
 	if s.richPanels == nil {
 		s.richPanels = make(map[int64]*richPanel)
@@ -128,7 +147,7 @@ func (s *Service) registerRichPanel(chatID, messageID int64, sig string) {
 	if old := s.richPanels[chatID]; old != nil {
 		oldID = old.messageID
 	}
-	s.richPanels[chatID] = &richPanel{messageID: messageID, sig: sig, lastEdit: time.Now()}
+	s.richPanels[chatID] = &richPanel{messageID: messageID, sig: sig, lastEdit: time.Now(), trackKey: trackKey, queueOpen: queueOpen}
 	s.richMu.Unlock()
 	if oldID != 0 && oldID != messageID {
 		s.richDelete(chatID, oldID)
@@ -234,7 +253,62 @@ func (s *Service) richNotify(snap player.Snapshot, urgent bool) {
 	}
 	s.richMu.Lock()
 	p := s.richPanels[snap.ChatID]
+	if p != nil && trackChanged(p.trackKey, snap) {
+		// New track playing: resend the player as a NEW message at
+		// the end of the chat (registerRichPanel deletes the old
+		// one) instead of editing a message buried up in the
+		// history. Only a real track-identity change lands here —
+		// repeated snapshots, the progress ticker, pause/seek/queue
+		// edits and loop restarts of the same track keep editing
+		// in place (see trackChanged). The send is claimed per
+		// chat like auto-creation so concurrent notifies cannot
+		// double-send; a failed send keeps the old panel editable
+		// (fall through to the pending edit below) and retries on
+		// a later event after the usual backoff, because the old
+		// panel's trackKey still names the previous track.
+		if s.richCreating == nil {
+			s.richCreating = make(map[int64]bool)
+		}
+		backoff := false
+		if until, ok := s.richRetryAt[snap.ChatID]; ok && time.Now().Before(until) {
+			backoff = true
+		}
+		if !s.richCreating[snap.ChatID] && !backoff {
+			s.richCreating[snap.ChatID] = true
+			s.richMu.Unlock()
+			err := s.sendRichPlayer(snap)
+			s.richMu.Lock()
+			delete(s.richCreating, snap.ChatID)
+			if err != nil {
+				if s.richRetryAt == nil {
+					s.richRetryAt = make(map[int64]time.Time)
+				}
+				s.richRetryAt[snap.ChatID] = time.Now().Add(richAutoRetryBackoff)
+			}
+			s.richMu.Unlock()
+			if err == nil {
+				return
+			}
+			if s.logger != nil {
+				s.logger.Warn("rich player track-change resend failed, keeping old panel",
+					"chat_id", snap.ChatID, "error", err)
+			}
+			s.richMu.Lock()
+			p = s.richPanels[snap.ChatID]
+			if p == nil {
+				// Panel torn down (stop/idle) while sending: do
+				// not fall into auto-creation and resurrect it.
+				s.richMu.Unlock()
+				return
+			}
+		}
+	}
 	if p != nil {
+		if p.trackKey == "" && (snap.State == player.StatePlaying || snap.State == player.StatePaused) {
+			// Panel created idle/preparing: adopt the first track
+			// it shows instead of resending right after creation.
+			p.trackKey = trackKeyOf(snap)
+		}
 		p.pending = &richUpdate{snap: snap, urgent: urgent || (p.pending != nil && p.pending.urgent)}
 		start := !p.editing
 		if start {
@@ -579,10 +653,10 @@ func richPlayerMessageState(snap player.Snapshot, withCover bool, queueOpen bool
 		if pos > snap.Current.Duration {
 			pos = snap.Current.Duration
 		}
-		// Original player's bar: 15 cells ▰/▱ (half-painted ◧ at
+		// Original player's bar: 12 cells ▰/▱ (half-painted ◧ at
 		// the playhead) and pos / total via
 		// the classic formatDuration (elapsed is empty at 0, e.g.
-		// "▱▱▱▱▱▱▱▱▱▱  / 2:38").
+		// "▱▱▱▱▱▱▱▱▱▱▱▱  / 2:38").
 		blocks = append(blocks, richPara(richText(fmt.Sprintf("%s %s / %s",
 			progressBar(pos, snap.Current.Duration),
 			formatDuration(pos), formatDuration(snap.Current.Duration)))))

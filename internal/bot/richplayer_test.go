@@ -28,6 +28,10 @@ func richSnap() player.Snapshot {
 			Duration:        270 * time.Second,
 			RequestedByName: "Gabriel",
 			Source:          "fallen",
+			// Stable track identity: title tweaks in tests below
+			// stay the SAME track (edit), only a different
+			// CacheKey is a track change (resend).
+			CacheKey: "magica-key",
 		},
 		Queue: []*player.QueueEntry{
 			{ID: 7, Title: "Resenha dos Amigos 2.0", Artist: "DG", DurationEstimate: 256 * time.Second},
@@ -186,19 +190,19 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 }
 
 func TestProgressBarOriginal(t *testing.T) {
-	// 15 cells ▰ (filled) / ▱ (empty), with the boundary cell
+	// 12 cells ▰ (filled) / ▱ (empty), with the boundary cell
 	// half-painted (◧) while the playhead is inside it.
-	if got, want := progressBar(0, 100*time.Second), strings.Repeat("▱", 15); got != want {
+	if got, want := progressBar(0, 100*time.Second), strings.Repeat("▱", 12); got != want {
 		t.Fatalf("0%% bar = %q, want %q", got, want)
 	}
-	if got, want := progressBar(50*time.Second, 100*time.Second), strings.Repeat("▰", 7)+"◧"+strings.Repeat("▱", 7); got != want {
+	if got, want := progressBar(50*time.Second, 100*time.Second), strings.Repeat("▰", 6)+strings.Repeat("▱", 6); got != want {
 		t.Fatalf("50%% bar = %q, want %q", got, want)
 	}
-	// 35%: 5 full + half-painted boundary + 9 empty.
-	if got, want := progressBar(70*time.Second, 200*time.Second), strings.Repeat("▰", 5)+"◧"+strings.Repeat("▱", 9); got != want {
+	// 37.5%: 4 full + half-painted boundary + 7 empty.
+	if got, want := progressBar(75*time.Second, 200*time.Second), strings.Repeat("▰", 4)+"◧"+strings.Repeat("▱", 7); got != want {
 		t.Fatalf("half-cell bar = %q, want %q", got, want)
 	}
-	if got, want := progressBar(100*time.Second, 100*time.Second), strings.Repeat("▰", 15); got != want {
+	if got, want := progressBar(100*time.Second, 100*time.Second), strings.Repeat("▰", 12); got != want {
 		t.Fatalf("100%% bar = %q, want %q", got, want)
 	}
 	if got := progressBar(time.Second, 0); got != "" {
@@ -277,14 +281,16 @@ func TestRichPlayerQueueOverflow(t *testing.T) {
 // richFake wires a Service with fake rich send/edit/delete and
 // records every call.
 type richFake struct {
-	mu      sync.Mutex
-	svc     *Service
-	sent    []int64
-	edited  []int64
-	deleted []int64
-	editErr error
-	nextID  int64
-	done    chan struct{}
+	mu       sync.Mutex
+	svc      *Service
+	sent     []int64
+	edited   []int64
+	deleted  []int64
+	editErr  error
+	sendErr  error
+	attempts int
+	nextID   int64
+	done     chan struct{}
 }
 
 func newRichFake() *richFake {
@@ -293,6 +299,10 @@ func newRichFake() *richFake {
 	f.svc.richSender = func(chatID int64, msg gotgbot.InputRichMessage, markup *gotgbot.InlineKeyboardMarkup) (int64, error) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.attempts++
+		if f.sendErr != nil {
+			return 0, f.sendErr
+		}
 		f.nextID++
 		f.sent = append(f.sent, f.nextID)
 		return f.nextID, nil
@@ -926,5 +936,194 @@ func TestRichPlayerShowsIdleLastError(t *testing.T) {
 	raw, _ := json.Marshal(msg)
 	if !strings.Contains(string(raw), "⚠️ preview exploded") {
 		t.Fatalf("idle LastError not surfaced in rich player:\n%s", raw)
+	}
+}
+
+// otherTrackSnap is richSnap playing a genuinely different track.
+func otherTrackSnap() player.Snapshot {
+	snap := richSnap()
+	snap.CurrentTitle = "Outra Faixa"
+	snap.Current.Title = "Outra Faixa"
+	snap.Current.CacheKey = "outra-key"
+	snap.Position = 0
+	return snap
+}
+
+func TestRichTrackChangeResendsAndDeletesOld(t *testing.T) {
+	f := newRichFake()
+	snap := richSnap()
+	f.svc.richNotify(snap, true) // auto-create for track A
+	sent, _, _ := f.counts()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %v, want 1 auto-created player", sent)
+	}
+	first := sent[0]
+	// Queue left open by the user must survive the resend; the
+	// no-cover degrade of track A must not carry to track B.
+	f.svc.toggleRichQueue(snap.ChatID)
+	f.svc.richMu.Lock()
+	f.svc.richPanels[snap.ChatID].noCoverThumb = "https://i.ytimg.com/vi/abc/hqdefault.jpg"
+	f.svc.richMu.Unlock()
+
+	// Track B starts playing: NEW message at the end, old deleted,
+	// no edit of the old one.
+	f.svc.richNotify(otherTrackSnap(), true)
+	sent, edited, deleted := f.counts()
+	if len(sent) != 2 || len(deleted) != 1 || deleted[0] != first || len(edited) != 0 {
+		t.Fatalf("track change: sent=%v edited=%v deleted=%v, want resend+delete old, no edit", sent, edited, deleted)
+	}
+	f.svc.richMu.Lock()
+	p := f.svc.richPanels[snap.ChatID]
+	queueOpen, noCover, key := p.queueOpen, p.noCoverThumb, p.trackKey
+	f.svc.richMu.Unlock()
+	if !queueOpen || noCover != "" || key != "k:outra-key" {
+		t.Fatalf("resent panel queueOpen=%v noCover=%q trackKey=%q, want true/\"\"/k:outra-key", queueOpen, noCover, key)
+	}
+
+	// Same track B again (ticker/repeated snapshot): no resend.
+	f.svc.richNotify(otherTrackSnap(), false)
+	// Pause of B edits the live message in place.
+	paused := otherTrackSnap()
+	paused.Paused = true
+	paused.State = player.StatePaused
+	f.svc.richNotify(paused, true)
+	f.waitEdit(t)
+	sent, edited, deleted = f.counts()
+	if len(sent) != 2 || len(deleted) != 1 {
+		t.Fatalf("same track resent: sent=%v deleted=%v", sent, deleted)
+	}
+	if len(edited) != 1 || edited[0] != sent[1] {
+		t.Fatalf("pause edited = %v, want [%d]", edited, sent[1])
+	}
+}
+
+func TestRichLoopRestartSameTrackDoesNotResend(t *testing.T) {
+	f := newRichFake()
+	snap := richSnap()
+	snap.Loop = true
+	snap.Position = 269 * time.Second
+	f.svc.richNotify(snap, true)
+	// Loop restarts the same prepared track from 0: edit only.
+	snap.Position = 0
+	f.svc.richNotify(snap, true)
+	f.waitEdit(t)
+	sent, edited, deleted := f.counts()
+	if len(sent) != 1 || len(deleted) != 0 || len(edited) != 1 || edited[0] != sent[0] {
+		t.Fatalf("loop restart: sent=%v edited=%v deleted=%v, want single player edited", sent, edited, deleted)
+	}
+}
+
+func TestRichPreparingNextTrackEditsThenPlayingResends(t *testing.T) {
+	f := newRichFake()
+	f.svc.richNotify(richSnap(), true)
+	sent, _, _ := f.counts()
+	first := sent[0]
+
+	// Next track still preparing (join unverified): edit in place,
+	// never resend yet.
+	prep := otherTrackSnap()
+	prep.State = player.StatePreparing
+	prep.Current = nil
+	f.svc.richNotify(prep, true)
+	f.waitEdit(t)
+	if sent, _, deleted := f.counts(); len(sent) != 1 || len(deleted) != 0 {
+		t.Fatalf("preparing resent: sent=%v deleted=%v", sent, deleted)
+	}
+	// It actually starts playing: now resend + delete old.
+	f.svc.richNotify(otherTrackSnap(), true)
+	sent, _, deleted := f.counts()
+	if len(sent) != 2 || len(deleted) != 1 || deleted[0] != first {
+		t.Fatalf("playing after preparing: sent=%v deleted=%v", sent, deleted)
+	}
+}
+
+func TestRichTrackChangeSendFailureKeepsOldPanelAndRetries(t *testing.T) {
+	f := newRichFake()
+	f.svc.richNotify(richSnap(), true)
+	sent, _, _ := f.counts()
+	first := sent[0]
+
+	f.mu.Lock()
+	f.sendErr = errors.New("Bad Request: rich messages are not supported")
+	f.mu.Unlock()
+	// Resend fails: old panel stays registered and editable — the
+	// pending edit lands on it showing the new track.
+	f.svc.richNotify(otherTrackSnap(), true)
+	f.waitEdit(t)
+	sent, edited, deleted := f.counts()
+	if len(sent) != 1 || len(deleted) != 0 || len(edited) != 1 || edited[0] != first {
+		t.Fatalf("failed resend: sent=%v edited=%v deleted=%v, want old panel kept+edited", sent, edited, deleted)
+	}
+	// Backoff: immediate repeats (ticker) do not hammer the API.
+	f.mu.Lock()
+	attempts := f.attempts
+	f.mu.Unlock()
+	f.svc.richNotify(otherTrackSnap(), false)
+	f.svc.richNotify(otherTrackSnap(), true)
+	f.mu.Lock()
+	if f.attempts != attempts {
+		t.Fatalf("send attempts during backoff = %d, want %d", f.attempts, attempts)
+	}
+	f.sendErr = nil
+	f.mu.Unlock()
+	// After the backoff window the resend is retried and succeeds.
+	f.svc.richMu.Lock()
+	f.svc.richRetryAt[richSnap().ChatID] = time.Now().Add(-time.Second)
+	f.svc.richMu.Unlock()
+	f.svc.richNotify(otherTrackSnap(), true)
+	sent, _, deleted = f.counts()
+	if len(sent) != 2 || len(deleted) != 1 || deleted[0] != first {
+		t.Fatalf("retry after backoff: sent=%v deleted=%v", sent, deleted)
+	}
+}
+
+func TestTrackChangedIdentity(t *testing.T) {
+	base := richSnap()
+	stored := trackKeyOf(base)
+	if stored != "k:magica-key" {
+		t.Fatalf("trackKeyOf = %q", stored)
+	}
+	if trackChanged(stored, base) {
+		t.Fatal("same track reported changed")
+	}
+	if !trackChanged(stored, otherTrackSnap()) {
+		t.Fatal("different CacheKey not reported changed")
+	}
+	// Pause/resume/seek/queue of the same track: no change.
+	same := richSnap()
+	same.Paused = true
+	same.State = player.StatePaused
+	same.Position = 200 * time.Second
+	same.Queue = nil
+	if trackChanged(stored, same) {
+		t.Fatal("pause/seek/queue of same track reported changed")
+	}
+	// Preparing/idle never resend, even for another title.
+	prep := otherTrackSnap()
+	prep.State = player.StatePreparing
+	prep.Current = nil
+	if trackChanged(stored, prep) {
+		t.Fatal("preparing reported changed")
+	}
+	// No stored identity (panel created idle): adopt, don't resend.
+	if trackChanged("", otherTrackSnap()) {
+		t.Fatal("empty stored key reported changed")
+	}
+	// Title+duration fallback when CacheKey/FilePath are absent.
+	a := richSnap()
+	a.Current.CacheKey = ""
+	b := otherTrackSnap()
+	b.Current.CacheKey = ""
+	if !trackChanged(trackKeyOf(a), b) {
+		t.Fatal("title fallback: different title not changed")
+	}
+	if trackChanged(trackKeyOf(a), a) {
+		t.Fatal("title fallback: same title reported changed (loop)")
+	}
+	// FilePath identity when CacheKey is absent.
+	a.Current.FilePath = "/cache/a.opus"
+	b.Current.FilePath = "/cache/b.opus"
+	if !trackChanged(trackKeyOf(a), b) || trackChanged(trackKeyOf(a), a) {
+		t.Fatal("filepath identity broken")
 	}
 }

@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Painel do MusicBOT</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --fb-bg:#0f1115; --fb-surface:#1a1d24; --fb-surface2:#232833;
+    --fb-text:#f2f4f8; --fb-hint:#9aa3b2; --fb-accent:#2ea6ff; --fb-danger:#ff5c5c;
+  }
+  @media (prefers-color-scheme: light){
+    :root{
+      --fb-bg:#f4f5f7; --fb-surface:#ffffff; --fb-surface2:#eceef2;
+      --fb-text:#16181d; --fb-hint:#6b7280; --fb-accent:#1f8ef0; --fb-danger:#e03131;
+    }
+  }
+  :root{
+    --bg:var(--tg-theme-bg-color,var(--fb-bg));
+    --surface:var(--tg-theme-section-bg-color,var(--tg-theme-secondary-bg-color,var(--fb-surface)));
+    --surface2:var(--tg-theme-secondary-bg-color,var(--fb-surface2));
+    --text:var(--tg-theme-text-color,var(--fb-text));
+    --hint:var(--tg-theme-subtitle-text-color,var(--tg-theme-hint-color,var(--fb-hint)));
+    --accent:var(--tg-theme-button-color,var(--fb-accent));
+    --accent-text:var(--tg-theme-button-text-color,#ffffff);
+    --danger:var(--tg-theme-destructive-text-color,var(--fb-danger));
+    --ok:#34c759; --warn:#ffb340; --info:#2ea6ff;
+    --border:rgba(128,128,128,.22);
+    --border:color-mix(in srgb,var(--text) 12%,transparent);
+    --radius:16px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    background:var(--bg); color:var(--text);
+    max-width:640px; margin:0 auto;
+    padding:16px 16px calc(28px + env(safe-area-inset-bottom));
+    line-height:1.45;
+  }
+  [hidden]{display:none !important}
+  button{font:inherit;cursor:pointer;border:0;background:none;color:inherit}
+  button:disabled{opacity:.55;cursor:default}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+  .top{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:16px}
+  .top h1{font-size:22px;font-weight:700;letter-spacing:-.01em}
+  .top p{color:var(--hint);font-size:14px;margin-top:2px}
+  .icon-btn{
+    flex:none;width:44px;height:44px;border-radius:12px;background:var(--surface);
+    border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--hint);
+  }
+  .icon-btn svg{width:20px;height:20px}
+  .icon-btn.spinning svg{animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+  .banner{
+    background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--danger);
+    border-radius:12px;padding:12px 14px;margin-bottom:16px;font-size:14px;
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+  }
+  .banner button{color:var(--accent);font-weight:600;flex:none;min-height:44px;padding:0 4px}
+
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:22px}
+  .stat{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px}
+  .stat .value{font-size:20px;font-weight:700;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .stat .label{color:var(--hint);font-size:12px;margin-top:2px}
+  .stat .sub{color:var(--hint);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  section{margin-bottom:22px}
+  .section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+  .section-head h2{font-size:16px;font-weight:700}
+  .add-btn{
+    background:var(--accent);color:var(--accent-text);font-weight:600;font-size:14px;
+    border-radius:12px;min-height:44px;padding:0 16px;display:flex;align-items:center;gap:6px;
+  }
+  .add-btn svg{width:16px;height:16px}
+
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:14px}
+  .card + .card{margin-top:10px}
+  .empty{
+    border:1px dashed var(--border);border-radius:var(--radius);padding:22px 16px;
+    text-align:center;color:var(--hint);font-size:14px;
+  }
+  .empty strong{color:var(--text);display:block;font-size:15px;margin-bottom:4px}
+
+  .account{display:flex;gap:12px}
+  .avatar{
+    flex:none;width:46px;height:46px;border-radius:50%;background:var(--surface2);
+    display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:var(--accent);
+  }
+  .account-main{flex:1;min-width:0}
+  .account-name{font-weight:600;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .account-meta{color:var(--hint);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .account-error{color:var(--danger);font-size:13px;margin-top:6px;overflow-wrap:anywhere}
+  .pill{
+    display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:600;
+    border-radius:999px;padding:3px 10px;margin-top:8px;background:var(--surface2);color:var(--hint);
+  }
+  .pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+  .pill.ok{color:var(--ok)} .pill.warn{color:var(--warn)}
+  .pill.bad{color:var(--danger)} .pill.info{color:var(--info)}
+  .pill.legacy::before{display:none}
+  .account-actions{display:flex;gap:8px;margin-top:12px}
+  .btn{
+    flex:1;min-height:44px;border-radius:12px;font-weight:600;font-size:14px;padding:0 14px;
+    display:flex;align-items:center;justify-content:center;gap:6px;
+  }
+  .btn.primary{background:var(--accent);color:var(--accent-text)}
+  .btn.ghost{background:var(--surface2);color:var(--text)}
+  .btn.danger-ghost{background:var(--surface2);color:var(--danger)}
+  .btn.danger{background:var(--danger);color:#fff}
+  .btn.wide{width:100%}
+
+  .call-title{font-weight:600;font-size:15px;overflow-wrap:anywhere}
+  .call-meta{color:var(--hint);font-size:13px;margin-top:2px;overflow-wrap:anywhere}
+  .progress{height:6px;border-radius:999px;background:var(--surface2);margin-top:12px;overflow:hidden}
+  .progress > div{height:100%;border-radius:999px;background:var(--accent);width:0%}
+  .progress > div.hot{background:var(--warn)}
+  .times{display:flex;justify-content:space-between;color:var(--hint);font-size:12px;margin-top:6px}
+
+  .cache-line{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+  .cache-line .big{font-size:17px;font-weight:700}
+  .cache-line .of{color:var(--hint);font-size:13px}
+  .cache-files{color:var(--hint);font-size:13px;margin-top:8px}
+  .card .btn{margin-top:14px}
+
+  .updated{color:var(--hint);font-size:12px;text-align:center;margin-top:4px}
+
+  .back-btn{color:var(--accent);font-weight:600;font-size:15px;min-height:44px;display:flex;align-items:center;gap:4px;margin-bottom:6px}
+  .login h2{font-size:20px;font-weight:700}
+  .login .subtitle{color:var(--hint);font-size:14px;margin:4px 0 18px}
+  .steps{display:flex;gap:8px;list-style:none;margin-bottom:20px}
+  .steps li{
+    flex:1;display:flex;align-items:center;gap:7px;font-size:13px;color:var(--hint);font-weight:600;
+  }
+  .steps .n{
+    flex:none;width:24px;height:24px;border-radius:50%;background:var(--surface2);
+    display:flex;align-items:center;justify-content:center;font-size:12px;
+  }
+  .steps li.active{color:var(--text)}
+  .steps li.active .n{background:var(--accent);color:var(--accent-text)}
+  .steps li.done{color:var(--ok)}
+  .steps li.done .n{background:var(--ok);color:#fff}
+  .field label{display:block;font-size:14px;font-weight:600;margin-bottom:8px}
+  .field input{
+    width:100%;min-height:52px;border-radius:12px;border:1px solid var(--border);
+    background:var(--surface);color:var(--text);font-size:17px;padding:0 14px;
+  }
+  .field input::placeholder{color:var(--hint)}
+  .field .hint{color:var(--hint);font-size:13px;margin-top:8px}
+  .field .btn{margin-top:16px;min-height:50px;font-size:15px}
+  .link-btn{color:var(--accent);font-weight:600;font-size:14px;min-height:44px;width:100%;margin-top:6px}
+  .login-error{
+    background:var(--surface);border:1px solid var(--border);border-left:3px solid var(--danger);
+    border-radius:12px;padding:12px 14px;font-size:14px;margin-bottom:16px;overflow-wrap:anywhere;
+  }
+  .cancel-btn{width:100%;min-height:44px;color:var(--hint);font-weight:600;font-size:14px;margin-top:14px}
+  .done{text-align:center;padding:18px 0 6px}
+  .done .check{
+    width:64px;height:64px;border-radius:50%;background:var(--ok);color:#fff;margin:0 auto 14px;
+    display:flex;align-items:center;justify-content:center;
+  }
+  .done .check svg{width:32px;height:32px}
+  .done p{font-size:15px;margin-bottom:18px;overflow-wrap:anywhere}
+
+  .overlay{
+    position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:20;
+    display:flex;align-items:flex-end;justify-content:center;padding:16px;
+    padding-bottom:calc(16px + env(safe-area-inset-bottom));
+  }
+  @media (min-width:560px){.overlay{align-items:center}}
+  .modal{background:var(--surface);border-radius:20px;padding:20px;width:100%;max-width:420px}
+  .modal h3{font-size:17px;font-weight:700;margin-bottom:8px}
+  .modal p{color:var(--hint);font-size:14px;overflow-wrap:anywhere}
+  .modal-actions{display:flex;gap:10px;margin-top:20px}
+  .modal-actions .btn{min-height:48px}
+
+  .toast{
+    position:fixed;left:50%;transform:translateX(-50%);z-index:30;
+    bottom:calc(20px + env(safe-area-inset-bottom));
+    background:var(--text);color:var(--bg);font-size:14px;font-weight:600;
+    border-radius:12px;padding:12px 16px;max-width:calc(100vw - 32px);text-align:center;
+    box-shadow:0 8px 28px rgba(0,0,0,.35);
+  }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div>
+    <h1>Painel do MusicBOT</h1>
+    <p>Contas assistentes, calls e cache</p>
+  </div>
+  <button type="button" class="icon-btn" id="refreshBtn" aria-label="Atualizar">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+  </button>
+</header>
+
+<div class="banner" id="banner" hidden>
+  <span id="bannerText"></span>
+  <button type="button" id="bannerRetry">Tentar de novo</button>
+</div>
+
+<main id="listView">
+  <div class="stats">
+    <div class="stat">
+      <div class="value" id="statAccounts">—</div>
+      <div class="label">Contas</div>
+      <div class="sub" id="statAccountsSub"></div>
+    </div>
+    <div class="stat">
+      <div class="value" id="statCalls">—</div>
+      <div class="label">Calls ativas</div>
+      <div class="sub" id="statCallsSub"></div>
+    </div>
+    <div class="stat">
+      <div class="value" id="statCache">—</div>
+      <div class="label">Cache</div>
+      <div class="sub" id="statCacheSub"></div>
+    </div>
+  </div>
+
+  <section aria-labelledby="accountsTitle">
+    <div class="section-head">
+      <h2 id="accountsTitle">Contas assistentes</h2>
+      <button type="button" class="add-btn" id="addBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        Adicionar
+      </button>
+    </div>
+    <div id="accountsList"></div>
+    <div class="empty" id="accountsEmpty" hidden>
+      <strong>Nenhuma conta ainda</strong>
+      Adicione uma conta assistente para o bot entrar nas calls.
+    </div>
+  </section>
+
+  <section aria-labelledby="callsTitle">
+    <div class="section-head"><h2 id="callsTitle">Call ativa</h2></div>
+    <div id="callsList"></div>
+    <div class="empty" id="callsEmpty" hidden>Nenhuma call ativa agora.</div>
+  </section>
+
+  <section aria-labelledby="cacheTitle">
+    <div class="section-head"><h2 id="cacheTitle">Cache de faixas</h2></div>
+    <div class="card">
+      <div class="cache-line">
+        <span class="big" id="cacheUsed">—</span>
+        <span class="of" id="cacheCap"></span>
+      </div>
+      <div class="progress" aria-hidden="true"><div id="cacheBar"></div></div>
+      <div class="cache-files" id="cacheFiles"></div>
+      <button type="button" class="btn ghost wide" id="cacheCleanBtn">Limpar cache</button>
+    </div>
+  </section>
+
+  <p class="updated" id="updatedAt"></p>
+</main>
+
+<section class="login" id="loginView" hidden aria-labelledby="loginTitle">
+  <button type="button" class="back-btn" id="loginBack">← Voltar</button>
+  <h2 id="loginTitle">Adicionar conta</h2>
+  <p class="subtitle" id="loginSubtitle">Entre com o número da conta assistente. O código chega no Telegram dela.</p>
+
+  <ol class="steps" id="stepsBar">
+    <li data-step="phone"><span class="n">1</span>Número</li>
+    <li data-step="code"><span class="n">2</span>Código</li>
+    <li data-step="password"><span class="n">3</span>Senha 2FA</li>
+  </ol>
+
+  <div class="login-error" id="loginError" hidden aria-live="polite"></div>
+
+  <div class="field" id="stepPhone">
+    <label for="phoneInput">Número de telefone</label>
+    <input id="phoneInput" type="tel" inputmode="tel" autocomplete="tel" placeholder="+55 11 90000-0000">
+    <p class="hint">Com código do país e DDD. Enviaremos um código de confirmação para essa conta.</p>
+    <button type="button" class="btn primary wide" id="sendCodeBtn">Enviar código</button>
+  </div>
+
+  <div class="field" id="stepCode" hidden>
+    <label for="codeInput">Código de confirmação</label>
+    <input id="codeInput" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="00000">
+    <p class="hint" id="codeHint">Digite o código que chegou no Telegram da conta.</p>
+    <button type="button" class="btn primary wide" id="confirmCodeBtn">Confirmar código</button>
+    <button type="button" class="link-btn" id="restartLoginBtn">Usar outro número</button>
+  </div>
+
+  <div class="field" id="stepPassword" hidden>
+    <label for="passwordInput">Senha de verificação em duas etapas</label>
+    <input id="passwordInput" type="password" autocomplete="current-password" placeholder="Senha 2FA da conta">
+    <p class="hint" id="passwordHint">Essa conta tem verificação em duas etapas.</p>
+    <button type="button" class="btn primary wide" id="confirmPasswordBtn">Confirmar senha</button>
+  </div>
+
+  <div class="done" id="stepDone" hidden>
+    <div class="check">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+    </div>
+    <p id="doneText">Conta conectada.</p>
+    <button type="button" class="btn primary wide" id="doneBtn">Voltar ao painel</button>
+  </div>
+
+  <button type="button" class="cancel-btn" id="cancelLoginBtn">Cancelar</button>
+</section>
+
+<div class="overlay" id="modalOverlay" hidden>
+  <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modalTitle">
+    <h3 id="modalTitle"></h3>
+    <p id="modalText"></p>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" id="modalCancel">Voltar</button>
+      <button type="button" class="btn danger" id="modalConfirm">Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden aria-live="polite"></div>
+
+<script>
+(function () {
+  "use strict";
+
+  var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try { tg.ready(); tg.expand(); } catch (e) { /* segue sem o SDK */ }
+  }
+  var initData = tg ? (tg.initData || "") : "";
+
+  function $(id) { return document.getElementById(id); }
+  var els = {
+    banner: $("banner"), bannerText: $("bannerText"), bannerRetry: $("bannerRetry"),
+    refreshBtn: $("refreshBtn"), listView: $("listView"), loginView: $("loginView"),
+    statAccounts: $("statAccounts"), statAccountsSub: $("statAccountsSub"),
+    statCalls: $("statCalls"), statCallsSub: $("statCallsSub"),
+    statCache: $("statCache"), statCacheSub: $("statCacheSub"),
+    accountsList: $("accountsList"), accountsEmpty: $("accountsEmpty"), addBtn: $("addBtn"),
+    callsList: $("callsList"), callsEmpty: $("callsEmpty"),
+    cacheUsed: $("cacheUsed"), cacheCap: $("cacheCap"), cacheBar: $("cacheBar"),
+    cacheFiles: $("cacheFiles"), cacheCleanBtn: $("cacheCleanBtn"),
+    updatedAt: $("updatedAt"),
+    loginTitle: $("loginTitle"), loginSubtitle: $("loginSubtitle"),
+    stepsBar: $("stepsBar"), loginError: $("loginError"),
+    stepPhone: $("stepPhone"), stepCode: $("stepCode"),
+    stepPassword: $("stepPassword"), stepDone: $("stepDone"),
+    phoneInput: $("phoneInput"), sendCodeBtn: $("sendCodeBtn"),
+    codeInput: $("codeInput"), codeHint: $("codeHint"), confirmCodeBtn: $("confirmCodeBtn"),
+    restartLoginBtn: $("restartLoginBtn"),
+    passwordInput: $("passwordInput"), passwordHint: $("passwordHint"),
+    confirmPasswordBtn: $("confirmPasswordBtn"),
+    doneText: $("doneText"), doneBtn: $("doneBtn"),
+    loginBack: $("loginBack"), cancelLoginBtn: $("cancelLoginBtn"),
+    modalOverlay: $("modalOverlay"), modalTitle: $("modalTitle"),
+    modalText: $("modalText"), modalCancel: $("modalCancel"), modalConfirm: $("modalConfirm"),
+    toast: $("toast")
+  };
+
+  var hasStatus = false;
+  var login = { id: null, replaceId: "", replaceName: "" };
+  var modalAction = null;
+  var toastTimer = null;
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " B";
+    var units = ["KB", "MB", "GB", "TB"];
+    var v = n;
+    for (var i = 0; i < units.length; i++) {
+      v = v / 1024;
+      if (v < 1024 || i === units.length - 1) {
+        return (v >= 100 ? Math.round(v) : v.toFixed(1).replace(".", ",")) + " " + units[i];
+      }
+    }
+    return n + " B";
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
+    var ss = String(s).padStart(2, "0");
+    return h > 0 ? h + ":" + mm + ":" + ss : mm + ":" + ss;
+  }
+
+  function initials(account) {
+    var base = (account.name || account.username || "?").trim();
+    var parts = base.split(/\s+/).filter(Boolean);
+    if (!parts.length) return "?";
+    var out = parts[0].charAt(0);
+    if (parts.length > 1) out += parts[parts.length - 1].charAt(0);
+    return out.toUpperCase();
+  }
+
+  function stateInfo(state) {
+    var s = String(state || "").toLowerCase();
+    if (["free", "idle", "available", "ready", "online"].indexOf(s) >= 0)
+      return { label: "Livre", cls: "ok", busy: false };
+    if (["in_use", "busy", "playing", "in_call", "active"].indexOf(s) >= 0)
+      return { label: "Tocando", cls: "warn", busy: true };
+    if (["revoked", "session_revoked", "unauthorized", "auth_revoked", "disconnected"].indexOf(s) >= 0)
+      return { label: "Sessão revogada", cls: "bad", busy: false };
+    if (["connecting", "starting", "logging_in", "pending"].indexOf(s) >= 0)
+      return { label: "Conectando", cls: "info", busy: false };
+    if (["error", "failed"].indexOf(s) >= 0)
+      return { label: "Erro", cls: "bad", busy: false };
+    return { label: s || "Desconhecido", cls: "", busy: false };
+  }
+
+  function callStateLabel(state) {
+    var s = String(state || "").toLowerCase();
+    if (s === "playing") return "Tocando";
+    if (s === "paused") return "Pausado";
+    if (s === "buffering" || s === "loading") return "Carregando";
+    if (s === "idle") return "Parado";
+    return state || "";
+  }
+
+  function api(path, options) {
+    options = options || {};
+    var headers = { "X-Telegram-Init-Data": initData };
+    var init = { method: options.method || "GET", headers: headers };
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(options.body);
+    }
+    return fetch(path, init).then(function (resp) {
+      return resp.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!resp.ok) {
+          var msg = data && data.error ? data.error : "Algo deu errado (" + resp.status + "). Tente de novo.";
+          throw new Error(msg);
+        }
+        return data;
+      });
+    }, function () {
+      throw new Error("Sem conexão com o servidor. Confira a internet e tente de novo.");
+    });
+  }
+
+  function showBanner(msg) {
+    els.bannerText.textContent = msg;
+    els.banner.hidden = false;
+  }
+  function hideBanner() { els.banner.hidden = true; }
+
+  function toast(msg) {
+    els.toast.textContent = msg;
+    els.toast.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { els.toast.hidden = true; }, 3800);
+  }
+
+  // ---------- lista / status ----------
+
+  function render(data) {
+    hasStatus = true;
+    var accounts = data.accounts || [];
+    var calls = data.calls || [];
+    var cache = data.cache || { used_bytes: 0, cap_bytes: 0, files: 0 };
+
+    var free = 0, busy = 0;
+    accounts.forEach(function (a) {
+      var info = stateInfo(a.state);
+      if (info.busy) busy++;
+      else if (info.cls === "ok") free++;
+    });
+    els.statAccounts.textContent = accounts.length;
+    els.statAccountsSub.textContent = accounts.length
+      ? free + (free === 1 ? " livre" : " livres") + (busy ? " · " + busy + " tocando" : "")
+      : "";
+    els.statCalls.textContent = calls.length;
+    els.statCallsSub.textContent = calls.length ? "agora" : "";
+    els.statCache.textContent = fmtBytes(cache.used_bytes);
+    els.statCacheSub.textContent = cache.cap_bytes ? "de " + fmtBytes(cache.cap_bytes) : "";
+
+    els.accountsEmpty.hidden = accounts.length > 0;
+    els.accountsList.innerHTML = accounts.map(function (a) {
+      var info = stateInfo(a.state);
+      var meta = [];
+      if (a.username) meta.push("@" + a.username.replace(/^@/, ""));
+      if (a.phone_masked) meta.push(a.phone_masked);
+      if (a.chat_id) meta.push("chat " + a.chat_id);
+      var created = "";
+      if (a.created_at) {
+        var d = new Date(a.created_at);
+        if (!isNaN(d) && d.getFullYear() > 2000)
+          created = "desde " + d.toLocaleDateString("pt-BR");
+      }
+      return '<div class="card"><div class="account">' +
+        '<div class="avatar" aria-hidden="true">' + esc(initials(a)) + "</div>" +
+        '<div class="account-main">' +
+          '<div class="account-name">' + esc(a.name || a.username || "Conta sem nome") + "</div>" +
+          (meta.length ? '<div class="account-meta">' + esc(meta.join(" · ")) + "</div>" : "") +
+          '<span class="pill ' + info.cls + '">' + esc(info.label) + "</span>" +
+          (a.legacy ? ' <span class="pill legacy">legada</span>' : "") +
+          (created ? ' <span class="pill legacy">' + esc(created) + "</span>" : "") +
+          (a.error ? '<div class="account-error">' + esc(a.error) + "</div>" : "") +
+        "</div></div>" +
+        '<div class="account-actions">' +
+          '<button type="button" class="btn ghost" data-action="replace" data-id="' + esc(a.id) +
+            '" data-name="' + esc(a.name || a.username || "") + '">Trocar</button>' +
+          '<button type="button" class="btn danger-ghost" data-action="remove" data-id="' + esc(a.id) +
+            '" data-name="' + esc(a.name || a.username || "") + '" data-busy="' + (info.busy ? "1" : "") +
+            '">Remover</button>' +
+        "</div></div>";
+    }).join("");
+
+    els.callsEmpty.hidden = calls.length > 0;
+    els.callsList.innerHTML = calls.map(function (c) {
+      var meta = [];
+      if (c.artist) meta.push(c.artist);
+      var label = callStateLabel(c.state);
+      if (label) meta.push(label);
+      if (c.chat_id) meta.push("chat " + c.chat_id);
+      meta.push(c.queue_len === 1 ? "1 na fila" : (c.queue_len || 0) + " na fila");
+      var bar = "";
+      if (c.duration_sec > 0) {
+        var pct = Math.min(100, Math.max(0, (c.position_sec / c.duration_sec) * 100));
+        bar = '<div class="progress" aria-hidden="true"><div style="width:' + pct.toFixed(1) + '%"></div></div>' +
+          '<div class="times"><span>' + fmtDur(c.position_sec) + "</span><span>" + fmtDur(c.duration_sec) + "</span></div>";
+      }
+      return '<div class="card">' +
+        '<div class="call-title">' + esc(c.title || "Sem título") + "</div>" +
+        '<div class="call-meta">' + esc(meta.join(" · ")) + "</div>" + bar + "</div>";
+    }).join("");
+
+    els.cacheUsed.textContent = fmtBytes(cache.used_bytes);
+    els.cacheCap.textContent = cache.cap_bytes ? "de " + fmtBytes(cache.cap_bytes) : "sem teto definido";
+    var pct = cache.cap_bytes > 0 ? Math.min(100, (cache.used_bytes / cache.cap_bytes) * 100) : 0;
+    els.cacheBar.style.width = pct.toFixed(1) + "%";
+    els.cacheBar.className = pct >= 85 ? "hot" : "";
+    els.cacheFiles.textContent = cache.files === 1
+      ? "1 arquivo em cache"
+      : (cache.files || 0) + " arquivos em cache";
+
+    els.updatedAt.textContent = "Atualizado às " +
+      new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  }
+
+  var loading = false;
+  function loadStatus() {
+    if (!initData) {
+      showBanner("Abra este painel pelo Telegram, no botão do bot. Fora dele não dá para confirmar que é você.");
+      els.accountsEmpty.hidden = false;
+      els.callsEmpty.hidden = false;
+      return Promise.resolve();
+    }
+    if (loading) return Promise.resolve();
+    loading = true;
+    els.refreshBtn.classList.add("spinning");
+    return api("/api/admin/status").then(function (data) {
+      hideBanner();
+      render(data || {});
+    }).catch(function (err) {
+      showBanner(err.message);
+      if (!hasStatus) {
+        els.accountsEmpty.hidden = false;
+        els.callsEmpty.hidden = false;
+      }
+    }).then(function () {
+      loading = false;
+      els.refreshBtn.classList.remove("spinning");
+    });
+  }
+
+  els.refreshBtn.addEventListener("click", loadStatus);
+  els.bannerRetry.addEventListener("click", loadStatus);
+  setInterval(function () {
+    if (!els.listView.hidden && !document.hidden) loadStatus();
+  }, 15000);
+
+  // ---------- modal de confirmação ----------
+
+  function openModal(opts) {
+    els.modalTitle.textContent = opts.title;
+    els.modalText.textContent = opts.text;
+    els.modalConfirm.textContent = opts.confirmLabel || "Confirmar";
+    els.modalConfirm.disabled = false;
+    modalAction = opts.onConfirm;
+    els.modalOverlay.hidden = false;
+    els.modalCancel.focus();
+  }
+  function closeModal() {
+    els.modalOverlay.hidden = true;
+    modalAction = null;
+  }
+  els.modalCancel.addEventListener("click", closeModal);
+  els.modalOverlay.addEventListener("click", function (ev) {
+    if (ev.target === els.modalOverlay) closeModal();
+  });
+  els.modalConfirm.addEventListener("click", function () {
+    if (!modalAction) { closeModal(); return; }
+    var action = modalAction;
+    els.modalConfirm.disabled = true;
+    els.modalConfirm.textContent = "Aguarde…";
+    Promise.resolve().then(action).then(closeModal, closeModal);
+  });
+
+  // ---------- remover / trocar / cache ----------
+
+  function doRemove(id, name, force) {
+    var path = "/api/admin/accounts/" + encodeURIComponent(id) + (force ? "?force=1" : "");
+    return api(path, { method: "DELETE" }).then(function () {
+      toast("Conta removida.");
+      return loadStatus();
+    }).catch(function (err) {
+      if (!force) {
+        openModal({
+          title: "Forçar a remoção?",
+          text: err.message + " Se confirmar, a conta" + (name ? " " + name : "") +
+            " sai do painel mesmo assim e a call dela pode cair.",
+          confirmLabel: "Forçar remoção",
+          onConfirm: function () { return doRemove(id, name, true); }
+        });
+      } else {
+        showBanner(err.message);
+      }
+    });
+  }
+
+  els.accountsList.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button[data-action]");
+    if (!btn) return;
+    var id = btn.getAttribute("data-id");
+    var name = btn.getAttribute("data-name") || "";
+    if (btn.getAttribute("data-action") === "replace") {
+      openLogin(id, name);
+      return;
+    }
+    var busy = btn.getAttribute("data-busy") === "1";
+    openModal({
+      title: "Remover conta?",
+      text: (name ? "A conta " + name : "Essa conta") +
+        " sai do painel e o bot não usa mais ela nas calls." +
+        (busy ? " Ela está tocando agora: a call pode cair." : ""),
+      confirmLabel: "Remover",
+      onConfirm: function () { return doRemove(id, name, busy); }
+    });
+  });
+
+  els.cacheCleanBtn.addEventListener("click", function () {
+    openModal({
+      title: "Limpar o cache?",
+      text: "As faixas baixadas são apagadas para liberar espaço. O que está tocando ou na fila é preservado; o resto baixa de novo quando pedirem.",
+      confirmLabel: "Limpar cache",
+      onConfirm: function () {
+        return api("/api/admin/cache/clean", { method: "POST", body: {} }).then(function (res) {
+          res = res || {};
+          toast("Cache limpo: " + (res.deleted || 0) +
+            (res.deleted === 1 ? " arquivo, " : " arquivos, ") +
+            fmtBytes(res.freed_bytes) + " liberados" +
+            (res.preserved ? ", " + res.preserved + " preservados" : "") + ".");
+          return loadStatus();
+        }).catch(function (err) { showBanner(err.message); });
+      }
+    });
+  });
+
+  // ---------- login em 3 passos ----------
+
+  function showStep(step) {
+    els.stepPhone.hidden = step !== "phone";
+    els.stepCode.hidden = step !== "code";
+    els.stepPassword.hidden = step !== "password";
+    els.stepDone.hidden = step !== "done";
+    els.cancelLoginBtn.hidden = step === "done";
+    els.stepsBar.hidden = step === "done";
+    var order = ["phone", "code", "password"];
+    var idx = order.indexOf(step);
+    Array.prototype.forEach.call(els.stepsBar.children, function (li, i) {
+      li.className = i < idx ? "done" : (i === idx ? "active" : "");
+    });
+    if (step === "code") els.codeInput.focus();
+    if (step === "password") els.passwordInput.focus();
+  }
+
+  function loginError(msg) {
+    if (msg) {
+      els.loginError.textContent = msg;
+      els.loginError.hidden = false;
+    } else {
+      els.loginError.hidden = true;
+    }
+  }
+
+  function openLogin(replaceId, replaceName) {
+    login = { id: null, replaceId: replaceId || "", replaceName: replaceName || "" };
+    els.phoneInput.value = "";
+    els.codeInput.value = "";
+    els.passwordInput.value = "";
+    loginError("");
+    if (replaceId) {
+      els.loginTitle.textContent = "Trocar conta";
+      els.loginSubtitle.textContent = "A nova conta entra no lugar de " +
+        (replaceName || "conta atual") + " assim que o login terminar.";
+    } else {
+      els.loginTitle.textContent = "Adicionar conta";
+      els.loginSubtitle.textContent =
+        "Entre com o número da conta assistente. O código chega no Telegram dela.";
+    }
+    els.listView.hidden = true;
+    els.loginView.hidden = false;
+    showStep("phone");
+    window.scrollTo(0, 0);
+  }
+
+  function closeLogin() {
+    login = { id: null, replaceId: "", replaceName: "" };
+    els.passwordInput.value = "";
+    els.loginView.hidden = true;
+    els.listView.hidden = false;
+    window.scrollTo(0, 0);
+    loadStatus();
+  }
+
+  function cancelLogin() {
+    var id = login.id;
+    login.id = null;
+    if (id) {
+      api("/api/admin/accounts/login/cancel", { method: "POST", body: { login_id: id } })
+        .catch(function () { /* cancelar é best-effort */ });
+    }
+    closeLogin();
+  }
+
+  els.addBtn.addEventListener("click", function () { openLogin("", ""); });
+  els.loginBack.addEventListener("click", cancelLogin);
+  els.cancelLoginBtn.addEventListener("click", cancelLogin);
+  els.doneBtn.addEventListener("click", closeLogin);
+  els.restartLoginBtn.addEventListener("click", function () {
+    var replaceId = login.replaceId, replaceName = login.replaceName;
+    var id = login.id;
+    login.id = null;
+    if (id) {
+      api("/api/admin/accounts/login/cancel", { method: "POST", body: { login_id: id } })
+        .catch(function () { /* best-effort */ });
+    }
+    openLogin(replaceId, replaceName);
+  });
+
+  function normalizeStep(step) {
+    var s = String(step || "").toLowerCase();
+    if (s.indexOf("pass") >= 0 || s.indexOf("2fa") >= 0) return "password";
+    if (s.indexOf("done") >= 0 || s.indexOf("complete") >= 0 ||
+        s.indexOf("success") >= 0 || s === "ok") return "done";
+    return "code";
+  }
+
+  function handleLoginView(view) {
+    view = view || {};
+    if (view.id) login.id = view.id;
+    loginError(view.error || "");
+    var step = normalizeStep(view.step);
+    if (step === "code") {
+      els.codeHint.textContent = view.phone_masked
+        ? "Digite o código que chegou no Telegram da conta " + view.phone_masked + "."
+        : "Digite o código que chegou no Telegram da conta.";
+      els.codeInput.value = "";
+      showStep("code");
+    } else if (step === "password") {
+      els.passwordHint.textContent = view.hint
+        ? "Essa conta tem verificação em duas etapas. Dica: " + view.hint
+        : "Essa conta tem verificação em duas etapas.";
+      els.passwordInput.value = "";
+      showStep("password");
+    } else {
+      var name = view.account && (view.account.name || view.account.username);
+      els.doneText.textContent = name
+        ? "Conta " + name + " conectada e pronta para as calls."
+        : "Conta conectada e pronta para as calls.";
+      login.id = null;
+      showStep("done");
+      loadStatus();
+    }
+  }
+
+  function setBusy(btn, busy, label) {
+    btn.disabled = busy;
+    if (label) btn.textContent = label;
+  }
+
+  els.sendCodeBtn.addEventListener("click", function () {
+    var phone = els.phoneInput.value.trim();
+    var digits = phone.replace(/\D/g, "");
+    if (digits.length < 8) {
+      loginError("Digite o número completo, com código do país e DDD.");
+      return;
+    }
+    loginError("");
+    setBusy(els.sendCodeBtn, true, "Enviando…");
+    api("/api/admin/accounts/login/start", {
+      method: "POST",
+      body: { phone: phone, replace_id: login.replaceId }
+    }).then(handleLoginView).catch(function (err) {
+      loginError(err.message);
+    }).then(function () {
+      setBusy(els.sendCodeBtn, false, "Enviar código");
+    });
+  });
+
+  els.confirmCodeBtn.addEventListener("click", function () {
+    var code = els.codeInput.value.replace(/\s/g, "");
+    if (!/^\d{3,10}$/.test(code)) {
+      loginError("Digite só os números do código recebido.");
+      return;
+    }
+    if (!login.id) {
+      loginError("Esse login expirou. Comece de novo.");
+      showStep("phone");
+      return;
+    }
+    loginError("");
+    setBusy(els.confirmCodeBtn, true, "Confirmando…");
+    api("/api/admin/accounts/login/code", {
+      method: "POST",
+      body: { login_id: login.id, code: code }
+    }).then(handleLoginView).catch(function (err) {
+      loginError(err.message);
+    }).then(function () {
+      setBusy(els.confirmCodeBtn, false, "Confirmar código");
+    });
+  });
+
+  els.confirmPasswordBtn.addEventListener("click", function () {
+    var password = els.passwordInput.value;
+    if (!password) {
+      loginError("Digite a senha de verificação em duas etapas.");
+      return;
+    }
+    if (!login.id) {
+      loginError("Esse login expirou. Comece de novo.");
+      showStep("phone");
+      return;
+    }
+    loginError("");
+    setBusy(els.confirmPasswordBtn, true, "Confirmando…");
+    api("/api/admin/accounts/login/password", {
+      method: "POST",
+      body: { login_id: login.id, password: password }
+    }).then(handleLoginView).catch(function (err) {
+      loginError(err.message);
+    }).then(function () {
+      els.passwordInput.value = "";
+      setBusy(els.confirmPasswordBtn, false, "Confirmar senha");
+    });
+  });
+
+  [els.phoneInput, els.codeInput, els.passwordInput].forEach(function (input) {
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter") return;
+      ev.preventDefault();
+      if (input === els.phoneInput) els.sendCodeBtn.click();
+      else if (input === els.codeInput) els.confirmCodeBtn.click();
+      else els.confirmPasswordBtn.click();
+    });
+  });
+
+  loadStatus();
+})();
+</script>
+</body>
+</html>

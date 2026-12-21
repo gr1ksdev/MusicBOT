@@ -227,3 +227,60 @@ func TestLoadOwnerID(t *testing.T) {
 		t.Error("bogus OWNER_ID must error")
 	}
 }
+
+func TestLoadAccountsDirAndPollingAppURL(t *testing.T) {
+	t.Setenv("MODE", "polling")
+	t.Setenv("APP_MODE", "")
+	t.Setenv("APP_URL", "https://bot.example.com")
+	t.Setenv("WEBHOOK_URL", "")
+	t.Setenv("ACCOUNTS_DIR", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AccountsDir != "data/accounts" {
+		t.Errorf("AccountsDir = %q, want data/accounts", cfg.AccountsDir)
+	}
+	t.Setenv("ACCOUNTS_DIR", "/srv/contas")
+	cfg, err = Load()
+	if err != nil || cfg.AccountsDir != "/srv/contas" {
+		t.Errorf("AccountsDir override = %q, err=%v", cfg.AccountsDir, err)
+	}
+	// APP_URL serves the admin miniapp even in polling: non-HTTPS is
+	// rejected there too (Telegram refuses it for Mini Apps).
+	t.Setenv("APP_URL", "http://bot.example.com")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for non-HTTPS APP_URL in polling mode")
+	}
+}
+
+func TestLoadIdleLeaveSeconds(t *testing.T) {
+	t.Setenv("IDLE_LEAVE_SECONDS", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdleLeaveSeconds != 60 {
+		t.Errorf("IdleLeaveSeconds = %d, want default 60", cfg.IdleLeaveSeconds)
+	}
+	t.Setenv("IDLE_LEAVE_SECONDS", "0")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdleLeaveSeconds != 0 {
+		t.Errorf("IdleLeaveSeconds = %d, want 0 (sair na hora)", cfg.IdleLeaveSeconds)
+	}
+	t.Setenv("IDLE_LEAVE_SECONDS", "-5")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.IdleLeaveSeconds != 60 {
+		t.Errorf("IdleLeaveSeconds = %d, want 60 (negativo volta ao padrão)", cfg.IdleLeaveSeconds)
+	}
+	t.Setenv("IDLE_LEAVE_SECONDS", "abc")
+	if _, err := Load(); err == nil {
+		t.Error("expected error for invalid IDLE_LEAVE_SECONDS")
+	}
+}

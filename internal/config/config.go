@@ -38,11 +38,20 @@ type Config struct {
 	Port             int    // internal listen port in webhook mode
 	AssistantSession string
 	AssistantPhone   string // optional; prompted at first login when empty
-	CacheDir         string
+	// AccountsDir holds the assistant-account pool: accounts.json
+	// metadata plus one MTProto session file per account. Treat the
+	// whole directory like a password (it is gitignored via data/).
+	AccountsDir string
+	CacheDir    string
 	// CacheMaxMB caps the downloaded-audio cache; when it grows past
 	// the cap the least recently used files are evicted down to about
 	// half. 0 (or negative) disables eviction.
 	CacheMaxMB int
+	// IdleLeaveSeconds is how long the assistant stays in the voice
+	// chat after the queue empties before leaving and freeing the
+	// account. Default 60; 0 leaves immediately; negative resets
+	// to the default. A paused track does not count as idle.
+	IdleLeaveSeconds int
 	// OwnerID gates owner-only admin commands (/clean). 0 = unset:
 	// those commands stay completely silent for everyone.
 	OwnerID         int64
@@ -66,6 +75,7 @@ func Load() (*Config, error) {
 		VoiceEngine:       strings.ToLower(envOr("VOICE_ENGINE", "gotd")),
 		AssistantSession:  envOr("ASSISTANT_SESSION_FILE", "data/session.json"),
 		AssistantPhone:    strings.TrimSpace(firstEnv("TELEGRAM_ASSISTANT_PHONE", "ASSISTANT_PHONE")),
+		AccountsDir:       envOr("ACCOUNTS_DIR", "data/accounts"),
 		CacheDir:          envOr("MUSIC_CACHE_DIR", "data/cache"),
 		FFmpegPath:        envOr("FFMPEG_PATH", "ffmpeg"),
 		FFprobePath:       envOr("FFPROBE_PATH", "ffprobe"),
@@ -93,6 +103,13 @@ func Load() (*Config, error) {
 	}
 	if cfg.CacheMaxMB < 0 {
 		cfg.CacheMaxMB = 0
+	}
+	cfg.IdleLeaveSeconds, err = envInt("IDLE_LEAVE_SECONDS", 60)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.IdleLeaveSeconds < 0 {
+		cfg.IdleLeaveSeconds = 60
 	}
 	if raw := strings.TrimSpace(os.Getenv("OWNER_ID")); raw != "" {
 		cfg.OwnerID, err = strconv.ParseInt(raw, 10, 64)
@@ -126,6 +143,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("MODE deve ser \"polling\" ou \"webhook\", recebido %q", cfg.Mode)
 	}
 	cfg.AppURL = strings.TrimRight(strings.TrimSpace(firstEnv("APP_URL", "WEBHOOK_URL")), "/")
+	// APP_URL also serves the owner admin miniapp (/admin), including
+	// in polling mode, so whenever it is set it must be public HTTPS
+	// (Telegram refuses non-HTTPS Mini App URLs anyway).
+	if cfg.AppURL != "" {
+		parsed, perr := url.Parse(cfg.AppURL)
+		if perr != nil || parsed.Scheme != "https" || parsed.Host == "" {
+			return nil, fmt.Errorf("APP_URL deve ser uma URL HTTPS válida, recebido %q", cfg.AppURL)
+		}
+	}
 	if cfg.Mode == "webhook" {
 		if cfg.AppURL == "" {
 			return nil, fmt.Errorf("APP_URL é obrigatória no modo webhook (URL pública HTTPS, ex.: https://bot.exemplo.com)")

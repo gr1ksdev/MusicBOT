@@ -38,6 +38,28 @@ import (
 	"musicbot/internal/stream"
 )
 
+// webhookPath is where Telegram POSTs updates (APP_URL + webhookPath).
+const webhookPath = "/telegram/webhook"
+
+// newHTTPMux builds the single public HTTP mux: admin miniapp (when
+// adminHandler is non-nil) plus the Telegram webhook (webhook mode).
+// The gotgbot handler prefix MUST be "/": AddWebhook stores the path
+// without the leading slash ("telegram/webhook") and the handler
+// looks up TrimPrefix(r.URL.Path, prefix) — with an empty prefix the
+// lookup keeps the slash, never matches, and every update 404s.
+func newHTTPMux(adminHandler http.Handler, updater *ext.Updater, webhook bool) *http.ServeMux {
+	mux := http.NewServeMux()
+	if adminHandler != nil {
+		mux.Handle("/admin", adminHandler)
+		mux.Handle("/admin/", adminHandler)
+		mux.Handle("/api/admin/", adminHandler)
+	}
+	if webhook {
+		mux.Handle(webhookPath, updater.GetHandlerFunc("/"))
+	}
+	return mux
+}
+
 // producerAdapter adapts stream.FFmpegProducer (concrete *Producer return)
 // to player.ProducerFactory (FrameStream interface return).
 type producerAdapter struct{ p *stream.FFmpegProducer }
@@ -286,9 +308,9 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	// internal listen port.
 	var httpServer *http.Server
 	if cfg.Mode == "webhook" || cfg.AppURL != "" {
-		mux := http.NewServeMux()
+		var adminHandler http.Handler
 		if cfg.AppURL != "" {
-			adminHandler := admin.New(admin.Config{
+			adminHandler = admin.New(admin.Config{
 				BotToken: cfg.TelegramBotToken,
 				OwnerID:  cfg.OwnerID,
 				Accounts: adminAccounts{pool: pool},
@@ -296,9 +318,6 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 				Calls:    adminCalls{players: players},
 				Logger:   logger,
 			})
-			mux.Handle("/admin", adminHandler)
-			mux.Handle("/admin/", adminHandler)
-			mux.Handle("/api/admin/", adminHandler)
 			if cfg.OwnerID == 0 {
 				logger.Warn("painel admin servido mas OWNER_ID vazio: API nega todo mundo; defina OWNER_ID no .env")
 			} else {
@@ -310,11 +329,10 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 			if serr != nil {
 				return serr
 			}
-			webhookPath := "/telegram/webhook"
 			if err := updater.AddWebhook(botClient, webhookPath, &ext.AddWebhookOpts{SecretToken: secret}); err != nil {
 				return fmt.Errorf("preparar webhook: %w", err)
 			}
-			mux.Handle(webhookPath, updater.GetHandlerFunc(""))
+			mux := newHTTPMux(adminHandler, updater, true)
 			httpServer = &http.Server{
 				Addr:              fmt.Sprintf(":%d", cfg.Port),
 				Handler:           mux,
@@ -339,7 +357,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		} else {
 			httpServer = &http.Server{
 				Addr:              fmt.Sprintf(":%d", cfg.Port),
-				Handler:           mux,
+				Handler:           newHTTPMux(adminHandler, updater, false),
 				ReadHeaderTimeout: 10 * time.Second,
 			}
 			go func() {

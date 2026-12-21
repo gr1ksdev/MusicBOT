@@ -1,0 +1,57 @@
+name: container
+
+# Builda a imagem com o motor NTgCalls e publica no GHCR a cada push
+# na main. A VPS só baixa a imagem pronta (docker compose pull) —
+# buildar na t3.small não vale a RAM. Tags: latest + SHA curto do
+# commit, pra rollback trocando a tag no compose.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Um build por vez por ref; não cancela o que já está rodando pra
+# não publicar imagem pela metade — o próximo push entra na fila.
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Login no GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tags da imagem (latest + SHA curto)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/gr1ksdev/musicbot
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build e push (linux/amd64, NTgCalls)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            WITH_NTGCALLS=1
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

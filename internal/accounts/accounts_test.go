@@ -668,11 +668,6 @@ func TestNewPoolValidation(t *testing.T) {
 		t.Fatal("missing AppID/AppHash should fail")
 	}
 	cfg := testConfig(dir)
-	cfg.Mode = "bogus"
-	if _, err := createPool(cfg, nil); err == nil {
-		t.Fatal("bad mode should fail")
-	}
-	cfg = testConfig(dir)
 	cfg.VoiceEngine = "bogus"
 	if _, err := createPool(cfg, nil); err == nil {
 		t.Fatal("bad voice engine should fail")

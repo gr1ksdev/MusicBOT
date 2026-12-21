@@ -7,7 +7,7 @@
 // the response params go back into NTgCalls Connect.
 //
 // NTgCalls does not consume RTP packets, so this session implements
-// player.FilePublisher (the same seam the RTMP backend uses): Publish
+// player.FilePublisher: Publish
 // receives the prepared cache file and feeds NTgCalls external PCM
 // frames (s16le, 48 kHz stereo, 10 ms chunks paced in real time) from
 // an ffmpeg pipe, with the Opus encoder bitrate set explicitly
@@ -22,7 +22,7 @@
 // are exactly 10 ms, paced at 10 ms, each stamped with its capture
 // time like the lib's own readers do.
 // Pause/resume map to the native NTgCalls controls; skip/stop/seek
-// restart or stop the pipe, exactly like RTMP.
+// restart or stop the pipe.
 //
 // Without the build tag this file still compiles; only the native
 // engine constructor is stubbed (ntgcalls_stub.go) and selecting
@@ -657,4 +657,14 @@ func ntgLibLogLevel(level int, msg string, debug bool) (slog.Level, bool) {
 	default:
 		return slog.LevelDebug, debug
 	}
+}
+
+// tailString returns the last n bytes of s (trimmed), for error logs
+// carrying an ffmpeg stderr tail.
+func tailString(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) > n {
+		return "..." + s[len(s)-n:]
+	}
+	return s
 }

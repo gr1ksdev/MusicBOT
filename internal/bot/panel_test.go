@@ -177,10 +177,6 @@ func TestPendingQueueLifecycle(t *testing.T) {
 	if got := len(svc.pending[1]); got != 2 {
 		t.Fatalf("pending len = %d, want 2", got)
 	}
-	svc.clearLastPending(1)
-	if got := len(svc.pending[1]); got != 1 {
-		t.Fatalf("after clearLastPending len = %d, want 1", got)
-	}
 	// deletePending with no bot configured still drains the queue.
 	svc.deletePending(1)
 	if got := len(svc.pending[1]); got != 0 {

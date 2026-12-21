@@ -23,13 +23,13 @@ Bot de grupo do Telegram que toca música no **voice chat** usando:
   → gotd transmite no voice chat
 ```
 
-O **join na call começa já no `/play`, em paralelo** com a busca e o download (o aquecimento do ICE fica escondido atrás deles), e a **próxima faixa da fila é baixada em segundo plano enquanto a atual toca** (prefetch de uma faixa só), então troca/skip não espera download. Entre sessões o assistente **fica na call** (keep-alive de 10 min) para não pagar o join de novo. Pausa, seek e troca de faixa emitem frames de silêncio para não congelar o relógio RTP; pular uma faixa pausada já começa a próxima tocando.
+O **join na call começa já no `/play`, em paralelo** com a busca e o download (o aquecimento do ICE fica escondido atrás deles), e a **próxima faixa da fila é baixada em segundo plano enquanto a atual toca** (prefetch de uma faixa só), então troca/skip não espera download. Quando a fila esvazia, a conta fica mais `IDLE_LEAVE_SECONDS` (padrão **60s**) na call e depois sai, voltando livre pro pool; um `/play` antes do prazo cancela a saída sem pagar o join de novo. Pausa, seek e troca de faixa emitem frames de silêncio para não congelar o relógio RTP; pular uma faixa pausada já começa a próxima tocando.
 
 ```text
 ┌─ Grupo (supergrupo + voice chat ativo)
 │   Usuário: /play <nome ou URL>
-│   Bot (gotgbot): painel com thumb + título clicável e botões só de ícones
-│        [⏪][⏸/▶][⏩][⏭]  [📃][🔁][⏹]
+│   Bot (gotgbot): player rich (capa, título, barra, fila retrátil)
+│        [II/▷] [⥁] [‣‣I] [▢]
 │   Assistente (gotd, conta de usuário): entra na chamada e transmite
 └─ FallenAPI (principal: busca/resolve/download) + TypeTube-Go (reserva): resolve + baixa arquivo → cache local
 ```
@@ -39,13 +39,14 @@ O **join na call começa já no `/play`, em paralelo** com a busca e o download 
 | Comando | Quem pode | O que faz |
 |---|---|---|
 | `/play <nome ou URL>` (alias `/p`) | Membros | Aceita busca, links do YouTube (`watch`, `youtu.be`, `shorts`, `music.youtube.com`), links Spotify/Apple Music/SoundCloud/etc. (via FallenAPI) e playlists/álbuns (expande até 25 faixas). Status Buscando/Preparando durante a preparação; o painel com thumb nasce já tocando e apaga o comando/status. Pedido com algo já tocando vira um aviso “foi adicionada à fila” (sem player novo) |
-| `/queue` / `/fila` | Membros | Abre o painel na visão de fila |
+| `/start` / `/help` | Todos | Ajuda |
+| `/queue` / `/fila` | Membros | Abre a fila do player (força o bloco retrátil abrir) |
 | `/now` / `/agora` | Membros | Reabre/atualiza o painel da faixa atual |
 | `/skip` | Membros | Pula a faixa atual (fila vazia: avisa e a atual continua tocando; com loop, reinicia a atual) |
 | `/pause` / `/resume` | Membros | Pausa/continua (retoma fila parada) |
 | `/stop` | Membros | Para e limpa a fila; o assistente sai da chamada |
 | `/seek <segundos>` | Membros | Ex.: `/seek -30`, `/seek 45` |
-| `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 5 controles); o painel clássico é só fallback se a criação do rich falhar |
+| `/richplayer` | Membros | Reenvia/atualiza o player principal em Rich Message (`sendRichMessage`), que é **criado sozinho** ao tocar (tempo real: capa, título, barra `▰▱` do player original, fila retrátil e os 4 controles); o painel clássico é só fallback se a criação do rich falhar |
 | `/clean` | Dono (`OWNER_ID`) | Limpa o cache de áudios baixados, preservando tocando/próxima; responde arquivos/MB liberados. Para qualquer outra pessoa (ou sem `OWNER_ID`) é silêncio total |
 | `/admin` | Dono (`OWNER_ID`) | No privado, manda botão Mini App pro painel admin (`APP_URL/admin`): contas assistentes (adicionar número→código→2FA, trocar, remover), cache e calls ativas. Silêncio total para qualquer outra pessoa |
 
@@ -86,7 +87,7 @@ cp .env.example .env   # preencha os valores
 docker compose up --build
 ```
 
-No primeiro login do assistente, rode uma vez de forma interativa para digitar telefone/código/2FA, ou gere a sessão localmente e copie o arquivo para o volume `music-session`. Cache de músicas e sessão persistem nos volumes `music-cache` e `music-session`.
+No primeiro login do assistente, rode uma vez de forma interativa para digitar telefone/código/2FA, ou gere a sessão localmente e copie o arquivo para o volume `music-session`. Cache de músicas, sessão legada e o pool de contas persistem nos volumes `music-cache`, `music-session` e `music-accounts` (`ACCOUNTS_DIR=/data/accounts` na imagem).
 
 ## Configuração (`.env`)
 
@@ -98,7 +99,7 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 | `FALLEN_TIMEOUT_MS` | `30000` | Timeout das chamadas FallenAPI/download |
 | `TYPETUBE_API_KEY` | — | Chave TypeTube (reserva de busca/resolve/download) |
 | `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
-| `ASSISTANT_MODE` | auto | `gotd` (WebRTC, VC interativa), `rtmp` (ffmpeg via chave de transmissão, só ouvintes) ou `dryrun` (sem áudio) |
+| `ASSISTANT_MODE` | auto | `gotd` (VC interativa) ou `dryrun` (sem áudio) |
 | `VOICE_ENGINE` | `gotd` | Quem negocia/transmite a call no modo gotd: `gotd` (pion, Go puro) ou `ntgcalls` (lib nativa, join rápido; exige build com tag, ver abaixo) |
 | `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
 | `APP_URL` | — | URL pública HTTPS: webhook (`APP_URL/telegram/webhook`) e painel admin (`APP_URL/admin`, também em polling) |
@@ -174,22 +175,10 @@ Limitações: Linux amd64/arm64 (glibc); a lib é LGPL-3.0 e entra como link
 dinâmico (`.so`); o teto de qualidade de "participante comum" da call
 continua — o ganho é entrar rápido, não milagre de áudio.
 
-## Modo RTMP (plano B)
-
-Com `ASSISTANT_MODE=rtmp`, em vez de falar como participante via WebRTC, o bot
-**empurra a música via ffmpeg usando a chave de transmissão** do Telegram
-(`phone.getGroupCallStreamRtmpUrl` + `phone.createGroupCall` com `rtmp_stream`):
-
-- A conta assistente precisa ser **admin do grupo com permissão de gerenciar chamadas** para criar a livestream RTMP e obter a chave.
-- O ffmpeg publica vídeo preto parado (640×360) + áudio AAC 256k; pausa usa um loop de silêncio/vídeo preto.
-- **Todos os outros participantes são apenas ouvintes** nesse modo (ninguém mais pode falar/publicar) e a latência de playback é maior (buffer de chunks do servidor).
-- A chave de transmissão é segredo: fica só em memória, nunca é logada; `revoke` gera uma nova.
-- Em troca, some o envio manual de pacotes RTP/WebRTC — útil se a rede/CPU local estiver deixando o áudio WebRTC “de lata”.
-
 ## Limitações do MVP
 
-- **Um voice chat por vez:** uma conta assistente = uma chamada simultânea. Outros grupos aguardam na fila (o painel mostra o estado).
-- **Modo WebRTC:** supergrupos com voice chat já iniciado por um admin (no modo RTMP o bot cria a livestream).
+- **Uma call por conta:** cada conta assistente toca num grupo por vez; com várias contas no pool, vários grupos tocam ao mesmo tempo. Sem conta livre, o grupo aguarda (erro visível no player; `/resume` retenta).
+- **Voice chat:** supergrupos com voice chat já iniciado por um admin; o assistente entra nele.
 - Resolução de grupos privados pelo assistente usa os diálogos recentes da conta (primeiras ~100 conversas) ou o `@username` público do grupo. Mantenha o assistente ativo no grupo.
 - Fila em memória: reiniciar o bot limpa a fila (o cache de músicas permanece).
 - Playlists expandem só a primeira página retornada pela API (até 25 faixas; sem paginação por cursor ainda).
@@ -199,13 +188,15 @@ Com `ASSISTANT_MODE=rtmp`, em vez de falar como participante via WebRTC, o bot
 ## Estrutura
 
 ```text
-cmd/bot/main.go          wiring, -check, sinais, polling/webhook
+cmd/bot                  wiring, -check, sinais, polling/webhook (admin.go: adaptadores do painel)
 internal/config          .env/ambiente (MODE, APP_URL, PORT, modos do assistente)
-internal/bot             gotgbot: comandos, botões, painel com thumb, anti-flood
-internal/player          fila por chat, estados, ritmo RTP, seek/pause/skip, keep-alive
-internal/music           provedores: FallenAPI principal (fallen.go + busca pontuada em search.go) + TypeTube reserva, cache por provedor
+internal/bot             gotgbot: comandos, botões, player rich + painel clássico (fallback), anti-flood
+internal/player          fila por chat, estados, ritmo RTP, seek/pause/skip, saída por ociosidade
+internal/music           provedores: FallenAPI principal (fallen.go + busca pontuada em search.go) + TypeTube reserva, cache com teto
 internal/stream          ffprobe + ffmpeg → frames Opus (demuxer Ogg)
-internal/assistant       gotd: login por telefone+código+2FA, join com retry/WriteAudio, publicador RTMP; modo dryrun
+internal/assistant       gotd: login, join com retry/WriteAudio, motor NTgCalls; modo dryrun
+internal/accounts        pool de contas assistentes (sessão por conta, login pelo painel)
+internal/admin           miniapp admin do dono (HTML embutido + API, initData validado)
 ```
 
 ## Testes
@@ -215,14 +206,14 @@ go test ./...
 go vet ./...
 ```
 
-Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com silêncio, skip (inclusive skip durante pause), stop, seek reiniciando o produtor no offset certo, keep-alive entre faixas, fallback RTP quando o publisher está desabilitado, demuxer Ogg, produção real com ffmpeg (se presente), seleção/extração de campos da TypeTube (thumb/artista/link), normalização de links do YouTube, expansão de playlist, painel (caption clicável, teclado só ícones, anti-flood com `retry after`), fluxo de login por telefone/2FA com sessão fake e parsing de `MODE`/`APP_URL`/`PORT` — tudo sem Telegram real.
+Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com silêncio, skip (inclusive skip durante pause), stop, seek reiniciando o produtor no offset certo, keep-alive entre faixas, fallback RTP quando o publisher está desabilitado, pool de contas e API admin com fakes, demuxer Ogg, produção real com ffmpeg (se presente), seleção/extração de campos da TypeTube (thumb/artista/link), normalização de links do YouTube, expansão de playlist, painel (caption clicável, teclado só ícones, anti-flood com `retry after`), fluxo de login por telefone/2FA com sessão fake e parsing de `MODE`/`APP_URL`/`PORT` — tudo sem Telegram real.
 
 ## Troubleshooting
 
 - **“no active voice chat”** — inicie o voice chat no grupo (admin) e use `/play` de novo ou `/resume`.
 - **“chat not found in assistant dialogs”** — a conta assistente ainda não entrou no grupo, ou o grupo não está nos diálogos recentes dela.
 - **Botão não responde para um membro** — confira se o clique foi no painel atual (um painel antigo é ignorado; use `/now`) e se o bot não está sem permissão de apagar mensagens, o que só afeta a limpeza de comando/status.
-- **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call (keep-alive). Se persistir, teste outra rede/VPS ou o modo RTMP.
+- **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call até a fila esvaziar + `IDLE_LEAVE_SECONDS`. Se persistir, teste outra rede/VPS ou o motor NTgCalls (`VOICE_ENGINE=ntgcalls`).
 - **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.
 - **ffmpeg sem libopus** — erro ao iniciar; instale um ffmpeg completo ou use o Docker.
 - **Quota/429 da FallenAPI** — busca/resolve/download caem automaticamente pra TypeTube (reserva); veja seu plano no `@FallenApiBot` (`/mykey`). Play de texto gasta 2 requisições da quota diária (busca + download). O arquivo dela costuma vir como mensagem num canal do Telegram (`cdnurl` `t.me/...`) e quem baixa é a conta assistente — ela precisa ter acesso a esse canal, senão o download também cai pra reserva.

@@ -27,7 +27,7 @@ type Config struct {
 	FallenTimeoutMs int
 	TelegramAppID   int
 	TelegramAppHash string
-	AssistantMode   string // "gotd", "rtmp" or "dryrun"
+	AssistantMode   string // "gotd" or "dryrun"
 	// VoiceEngine selects who negotiates/transmits the group call in
 	// gotd mode: "gotd" (default, pion WebRTC, pure Go) or "ntgcalls"
 	// (native NTgCalls via CGO, build tag ntgcalls). The assistant
@@ -180,8 +180,8 @@ func Load() (*Config, error) {
 			cfg.AssistantMode = "dryrun"
 		}
 	}
-	if cfg.AssistantMode != "gotd" && cfg.AssistantMode != "dryrun" && cfg.AssistantMode != "rtmp" {
-		return nil, fmt.Errorf("ASSISTANT_MODE deve ser \"gotd\", \"rtmp\" ou \"dryrun\", recebido %q", cfg.AssistantMode)
+	if cfg.AssistantMode != "gotd" && cfg.AssistantMode != "dryrun" {
+		return nil, fmt.Errorf("ASSISTANT_MODE deve ser \"gotd\" ou \"dryrun\", recebido %q", cfg.AssistantMode)
 	}
 	if cfg.VoiceEngine != "gotd" && cfg.VoiceEngine != "ntgcalls" {
 		return nil, fmt.Errorf("VOICE_ENGINE deve ser \"gotd\" ou \"ntgcalls\", recebido %q", cfg.VoiceEngine)
@@ -234,7 +234,7 @@ func (c *Config) ValidateRun() error {
 	if c.TypeTubeAPIKey == "" {
 		return fmt.Errorf("TYPETUBE_API_KEY é obrigatória (pegue uma gratuita com @TypeTubeBot no Telegram)")
 	}
-	if c.AssistantMode == "gotd" || c.AssistantMode == "rtmp" {
+	if c.AssistantMode == "gotd" {
 		if c.TelegramAppID == 0 || c.TelegramAppHash == "" {
 			return fmt.Errorf("modo gotd exige TELEGRAM_APP_ID e TELEGRAM_APP_HASH (my.telegram.org)")
 		}

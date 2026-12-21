@@ -128,7 +128,7 @@ const (
 )
 
 // TrackController exposes playback control state to a FilePublisher
-// (e.g. the RTMP backend), so pause/skip/stop/seek keep working regardless
+// (the NTgCalls backend), so pause/skip/stop/seek keep working regardless
 // of the transport in use.
 type TrackController interface {
 	Paused() bool
@@ -139,7 +139,7 @@ type TrackController interface {
 	// into the player so Snapshot.Position (progress bar / elapsed
 	// time in the panel and the rich player) advances on the
 	// FilePublisher path too. Without it the position stayed 0 for
-	// the whole track on NTgCalls/RTMP (only the RTP path updated
+	// the whole track on NTgCalls (only the RTP path updated
 	// it). Publishers report a few times per second and
 	// immediately on seek; while paused the position must freeze.
 	ReportPosition(pos time.Duration)
@@ -147,9 +147,9 @@ type TrackController interface {
 
 // FilePublisher is an optional VoiceSession capability used instead of
 // RTP packet publishing: the backend receives the prepared local file and
-// drives playback itself (e.g. ffmpeg pushing RTMP to Telegram).
+// drives playback itself (NTgCalls feeding external PCM frames).
 // PublishEnabled must return false when the backend should use the RTP
-// path instead (a session may implement Publish for one mode only).
+// path instead.
 type FilePublisher interface {
 	PublishEnabled() bool
 	Publish(ctx context.Context, ref ChatRef, prepared *PreparedTrack, ctl TrackController) (PlayOutcome, error)
@@ -167,7 +167,6 @@ const (
 // Snapshot is an immutable view of a chat player for UI rendering.
 type Snapshot struct {
 	ChatID       int64
-	ChatUsername string
 	State        State
 	Current      *PreparedTrack
 	CurrentTitle string
@@ -657,7 +656,7 @@ func (m *Manager) Snapshot(ref ChatRef) (Snapshot, bool) {
 	p, ok := m.chats[ref.ID]
 	m.mu.Unlock()
 	if !ok {
-		return Snapshot{ChatID: ref.ID, ChatUsername: ref.Username, State: StateIdle, Generation: 1}, false
+		return Snapshot{ChatID: ref.ID, State: StateIdle, Generation: 1}, false
 	}
 	return p.Snapshot(), true
 }
@@ -920,15 +919,14 @@ func (p *ChatPlayer) Snapshot() Snapshot {
 
 func (p *ChatPlayer) snapshotLocked() Snapshot {
 	snap := Snapshot{
-		ChatID:       p.ref.ID,
-		ChatUsername: p.ref.Username,
-		State:        p.state,
-		Paused:       p.paused,
-		Loop:         p.loop,
-		Generation:   p.generation,
-		Position:     p.position,
-		LastError:    p.lastErr,
-		Running:      p.running,
+		ChatID:     p.ref.ID,
+		State:      p.state,
+		Paused:     p.paused,
+		Loop:       p.loop,
+		Generation: p.generation,
+		Position:   p.position,
+		LastError:  p.lastErr,
+		Running:    p.running,
 	}
 	if p.current != nil {
 		cur := *p.current
@@ -1419,7 +1417,7 @@ func (p *ChatPlayer) resetRTPCounters() {
 var errVoiceWrite = errors.New("voice write failed")
 
 // filePublisherOf reports whether this chat's voice session publishes
-// whole files (RTMP/NTgCalls) instead of taking RTP packets. Checked
+// whole files (NTgCalls) instead of taking RTP packets. Checked
 // per session: pooled accounts each carry their own backend.
 func filePublisherOf(voice VoiceSession) (FilePublisher, bool) {
 	fp, ok := voice.(FilePublisher)
@@ -1429,7 +1427,7 @@ func filePublisherOf(voice VoiceSession) (FilePublisher, bool) {
 func (p *ChatPlayer) playTrack(ctx context.Context, voice VoiceSession, entry *QueueEntry, prepared *PreparedTrack, pre FrameStream) (outcome, error) {
 	m := p.manager
 
-	// RTMP/file backend: delegate the whole track to the publisher.
+	// File backend: delegate the whole track to the publisher.
 	if fp, ok := filePublisherOf(voice); ok {
 		oc, err := fp.Publish(ctx, p.ref, prepared, p)
 		switch oc {

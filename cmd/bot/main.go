@@ -145,7 +145,7 @@ func runCheck(cfg *config.Config, logger *slog.Logger) int {
 
 	// Assistant account.
 	switch cfg.AssistantMode {
-	case "gotd", "rtmp":
+	case "gotd":
 		if cfg.TelegramAppID == 0 || cfg.TelegramAppHash == "" {
 			report(false, "modo gotd exige TELEGRAM_APP_ID/TELEGRAM_APP_HASH")
 		} else {
@@ -153,11 +153,7 @@ func runCheck(cfg *config.Config, logger *slog.Logger) int {
 			if cfg.AssistantPhone != "" {
 				phoneInfo = "telefone=" + cfg.AssistantPhone
 			}
-			modeLabel := "gotd/WebRTC"
-			if cfg.AssistantMode == "rtmp" {
-				modeLabel = "gotd/RTMP"
-			}
-			report(true, "assistant via %s (app_id=%d, sessão=%s, %s)", modeLabel, cfg.TelegramAppID, cfg.AssistantSession, phoneInfo)
+			report(true, "assistant via gotd/WebRTC (app_id=%d, sessão=%s, %s)", cfg.TelegramAppID, cfg.AssistantSession, phoneInfo)
 		}
 	case "dryrun":
 		fmt.Println("WARN assistant em modo dryrun: nenhum áudio real será enviado ao voice chat")
@@ -212,10 +208,6 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		voice = assistant.NewDryRun(logger)
 		logger.Warn("assistant em modo dryrun: comandos/fila/download funcionam, mas nada será ouvido no voice chat")
 	} else {
-		playbackMode := assistant.ModeWebRTC
-		if cfg.AssistantMode == "rtmp" {
-			playbackMode = assistant.ModeRTMP
-		}
 		// Pool of assistant accounts: each group takes a free account
 		// (one call per account, several groups at once). The legacy
 		// .env account (ASSISTANT_SESSION_FILE/PHONE) is migrated into
@@ -229,7 +221,6 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 			Dir:               cfg.AccountsDir,
 			AppID:             cfg.TelegramAppID,
 			AppHash:           cfg.TelegramAppHash,
-			Mode:              playbackMode,
 			VoiceEngine:       cfg.VoiceEngine,
 			FFmpegPath:        cfg.FFmpegPath,
 			FFprobePath:       cfg.FFprobePath,

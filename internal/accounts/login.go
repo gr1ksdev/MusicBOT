@@ -475,7 +475,6 @@ func (p *Pool) runLogin(att *loginAttempt) {
 		AppHash:              p.cfg.AppHash,
 		SessionFile:          att.tmpFile,
 		Phone:                att.phone,
-		Mode:                 p.cfg.Mode,
 		FFmpegPath:           p.cfg.FFmpegPath,
 		FFprobePath:          p.cfg.FFprobePath,
 		LoginIO:              att.io,

@@ -105,14 +105,6 @@ func (s *Service) WithTelegramDownloader(d TelegramMediaDownloader) *Service {
 	return s
 }
 
-// FallenConfigured reports whether the primary provider is enabled.
-func (s *Service) FallenConfigured() bool { return s.fallen.Configured() }
-
-// Quota proxies the TypeTube quota endpoint (diagnostics/-check).
-func (s *Service) Quota() (map[string]any, error) {
-	return s.client.Quota()
-}
-
 // Resolve turns user input into one or more queue entries (a playlist URL
 // expands to many). With FallenAPI configured it is primary for both
 // platform links (Spotify, Apple Music, SoundCloud, ...) and text

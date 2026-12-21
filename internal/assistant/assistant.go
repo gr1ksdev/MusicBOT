@@ -54,7 +54,6 @@ type DryRun struct {
 	mu      sync.Mutex
 	joined  *player.ChatRef
 	packets int64
-	silence int64
 	logger  *slog.Logger
 }
 
@@ -92,19 +91,7 @@ func (d *DryRun) Leave(_ context.Context, _ player.ChatRef) error {
 	return nil
 }
 
-func (d *DryRun) Packets() int64 {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.packets
-}
-
 // ---------------- gotd session ----------------
-
-// Playback modes for GotdSession.
-const (
-	ModeWebRTC = "webrtc" // assistant speaks as a participant via RTP/WebRTC
-	ModeRTMP   = "rtmp"   // ffmpeg publishes via RTMP stream key; everyone else listens
-)
 
 // LoginIO abstracts the interactive login prompts (phone, code, 2FA)
 // so login can be driven from somewhere other than a terminal — the
@@ -133,9 +120,8 @@ type GotdConfig struct {
 	// Phone is the assistant account number in international format
 	// (e.g. +5511999999999). If empty, it is prompted on first login.
 	Phone string
-	// Mode is ModeWebRTC (default) or ModeRTMP.
-	Mode string
-	// FFmpegPath/FFprobePath are used by the RTMP publisher (and probing).
+	// FFmpegPath/FFprobePath feed the NTgCalls publisher (ffmpeg PCM
+	// pipe + ffprobe duration) wrapping this session.
 	FFmpegPath  string
 	FFprobePath string
 	// LoginIO, when set, drives the login prompts instead of the
@@ -166,14 +152,8 @@ type GotdSession struct {
 	disableTerm bool
 	onLoginStep func(step, hint string)
 	sessionFile string
-	mode        string
 	ffmpegPath  string
 	ffprobePath string
-
-	// RTMP state (mode == ModeRTMP), guarded by mu.
-	pubURL     string
-	pubCall    *tg.InputGroupCall
-	pubCreated bool
 
 	readyCh   chan struct{}
 	readyOnce sync.Once
@@ -236,10 +216,6 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 		logger.Debug("group call participants updated", "count", len(parts))
 	})
 
-	mode := cfg.Mode
-	if mode == "" {
-		mode = ModeWebRTC
-	}
 	ffmpegPath := cfg.FFmpegPath
 	if ffmpegPath == "" {
 		ffmpegPath = "ffmpeg"
@@ -262,7 +238,6 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 		disableTerm: cfg.DisableTerminalLogin,
 		onLoginStep: cfg.OnLoginStep,
 		sessionFile: cfg.SessionFile,
-		mode:        mode,
 		ffmpegPath:  ffmpegPath,
 		ffprobePath: ffprobePath,
 		readyCh:     make(chan struct{}),
@@ -693,10 +668,6 @@ func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 		return ErrNotConnected
 	}
 
-	if s.mode == ModeRTMP {
-		return s.joinRTMP(ctx, ref)
-	}
-
 	call, err := s.resolveGroupCall(ctx, ref)
 	if err != nil {
 		return err
@@ -751,9 +722,6 @@ func (s *GotdSession) Join(ctx context.Context, ref player.ChatRef) error {
 }
 
 func (s *GotdSession) WriteAudio(pkt *rtp.Packet) error {
-	if s.mode == ModeRTMP {
-		return fmt.Errorf("RTMP mode does not accept RTP packets (audio is published by ffmpeg)")
-	}
 	s.mu.Lock()
 	joined := s.joined != nil
 	s.mu.Unlock()
@@ -771,28 +739,8 @@ func (s *GotdSession) Leave(ctx context.Context, ref player.ChatRef) error {
 		s.mu.Unlock()
 		return nil
 	}
-	mode := s.mode
-	pubCall := s.pubCall
-	pubCreated := s.pubCreated
 	s.joined = nil
-	s.pubURL = ""
-	s.pubCall = nil
-	s.pubCreated = false
 	s.mu.Unlock()
-
-	if mode == ModeRTMP {
-		// The ffmpeg publisher has already been stopped by Publish
-		// returning. Only discard the call if we created it.
-		if pubCreated && pubCall != nil {
-			discardCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			if _, err := s.client.API().PhoneDiscardGroupCall(discardCtx, pubCall); err != nil {
-				return fmt.Errorf("discard RTMP group call: %w", err)
-			}
-		}
-		s.logger.Info("left RTMP voice chat", "chat_id", ref.ID)
-		return nil
-	}
 
 	leaveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

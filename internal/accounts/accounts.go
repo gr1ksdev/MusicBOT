@@ -55,7 +55,7 @@ const (
 // ErrNoAccount is returned by Acquire when no account can take a call.
 var ErrNoAccount = errors.New("nenhuma conta assistente livre: todas estão ocupadas/desconectadas ou nenhuma foi cadastrada — veja o painel de contas")
 
-// Config configures the pool. Dir/AppID/AppHash/Mode/VoiceEngine and
+// Config configures the pool. Dir/AppID/AppHash/VoiceEngine and
 // the legacy fields mirror the bot config (.env).
 type Config struct {
 	// Dir holds accounts.json and the per-account session files.
@@ -63,8 +63,6 @@ type Config struct {
 	Dir     string
 	AppID   int
 	AppHash string
-	// Mode is assistant.ModeWebRTC (default) or assistant.ModeRTMP.
-	Mode string
 	// VoiceEngine is assistant.EngineGotd (default) or
 	// assistant.EngineNTgCalls; each account gets its own backend
 	// instance via assistant.NewVoiceSession.
@@ -223,12 +221,6 @@ func NewPool(cfg Config) (*Pool, error) {
 func createPool(cfg Config, factory sessionFactory) (*Pool, error) {
 	if cfg.Dir == "" {
 		cfg.Dir = "data/accounts"
-	}
-	if cfg.Mode == "" {
-		cfg.Mode = assistant.ModeWebRTC
-	}
-	if cfg.Mode != assistant.ModeWebRTC && cfg.Mode != assistant.ModeRTMP {
-		return nil, fmt.Errorf("modo de reprodução inválido %q (use %q ou %q)", cfg.Mode, assistant.ModeWebRTC, assistant.ModeRTMP)
 	}
 	if cfg.VoiceEngine == "" {
 		cfg.VoiceEngine = assistant.EngineGotd
@@ -428,7 +420,6 @@ func (p *Pool) gotdConfig(meta accountMeta) assistant.GotdConfig {
 		AppHash:              p.cfg.AppHash,
 		SessionFile:          p.sessionPath(meta),
 		Phone:                phone,
-		Mode:                 p.cfg.Mode,
 		FFmpegPath:           p.cfg.FFmpegPath,
 		FFprobePath:          p.cfg.FFprobePath,
 		DisableTerminalLogin: true,

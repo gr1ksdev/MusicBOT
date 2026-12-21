@@ -320,9 +320,6 @@ func TestNoKeyKeepsTypeTubeOnlyPath(t *testing.T) {
 	f.results = spotifyResult()
 	svc, reserveResolves, reserveDownloads := newTestService(t, f, false)
 
-	if svc.FallenConfigured() {
-		t.Fatal("FallenConfigured = true sem chave")
-	}
 	entries, err := svc.Resolve(context.Background(), "https://open.spotify.com/track/xyz", "@alice", 42)
 	if err != nil {
 		t.Fatal(err)

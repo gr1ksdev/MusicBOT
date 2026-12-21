@@ -585,12 +585,6 @@ func richThumbURL(snap player.Snapshot) string {
 	return richCoverURL(thumb, snap.CurrentWebpageURL)
 }
 
-// richPlayerMessage builds the rich blocks + controls markup for a
-// snapshot with the queue expanded (direct-construction helper).
-func richPlayerMessage(snap player.Snapshot, withCover bool) (gotgbot.InputRichMessage, *gotgbot.InlineKeyboardMarkup) {
-	return richPlayerMessageState(snap, withCover, true)
-}
-
 // richPlayerMessageState builds the rich blocks + controls markup
 // for a snapshot. withCover=false omits the photo block (degrade
 // path). queueOpen is the server-side open state of the queue

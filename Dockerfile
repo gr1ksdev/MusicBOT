@@ -22,7 +22,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -d /data -s /bin/sh app \
-    && mkdir -p /data/cache /data/session \
+    && mkdir -p /data/cache /data/session /data/accounts \
     && chown -R app:app /data
 COPY --from=build /musicbot /usr/local/bin/musicbot
 # Present (real lib) only in WITH_NTGCALLS=1 builds; empty placeholder
@@ -33,6 +33,7 @@ RUN ldconfig
 USER app
 WORKDIR /data
 ENV MUSIC_CACHE_DIR=/data/cache \
-    ASSISTANT_SESSION_FILE=/data/session/session.json
-VOLUME ["/data/cache", "/data/session"]
+    ASSISTANT_SESSION_FILE=/data/session/session.json \
+    ACCOUNTS_DIR=/data/accounts
+VOLUME ["/data/cache", "/data/session", "/data/accounts"]
 ENTRYPOINT ["/usr/local/bin/musicbot"]

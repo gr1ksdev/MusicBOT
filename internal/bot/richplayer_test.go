@@ -49,7 +49,7 @@ func blockTypes(msg gotgbot.InputRichMessage) []string {
 }
 
 func TestRichPlayerMessagePlaying(t *testing.T) {
-	msg, markup := richPlayerMessage(richSnap(), true)
+	msg, markup := richPlayerMessageState(richSnap(), true, true)
 	types := blockTypes(msg)
 	if len(types) == 0 || types[0] != "photo" {
 		t.Fatalf("first block = %v, want photo cover first", types)
@@ -105,7 +105,7 @@ func TestRichPlayerMessageNoThumbNoQueue(t *testing.T) {
 	snap.CurrentThumbURL = ""
 	snap.CurrentWebpageURL = "" // no thumbnail to derive either
 	snap.Queue = nil
-	msg, markup := richPlayerMessage(snap, true)
+	msg, markup := richPlayerMessageState(snap, true, true)
 	if richHasPhoto(msg) {
 		t.Fatalf("photo block without thumbnail: %v", blockTypes(msg))
 	}
@@ -118,7 +118,7 @@ func TestRichPlayerMessageNoThumbNoQueue(t *testing.T) {
 }
 
 func TestRichPlayerMessageNothingPlaying(t *testing.T) {
-	msg, markup := richPlayerMessage(player.Snapshot{ChatID: -100123}, true)
+	msg, markup := richPlayerMessageState(player.Snapshot{ChatID: -100123}, true, true)
 	if markup != nil {
 		t.Fatalf("markup = %+v, want nil when idle", markup)
 	}
@@ -165,7 +165,7 @@ func TestRichPlayerV2NoTofuNoFooterTitleUnlinked(t *testing.T) {
 	snap.Queue = snap.Queue[:1]
 	snap.Queue[0].Title = "ZÉ VAQUEIRO 2023 - MUSICAS NOVAS ZÉ VAQUEIRO 2023 AS MELHORES"
 	snap.Queue[0].WebpageURL = "https://www.youtube.com/watch?v=xyz"
-	msg, _ := richPlayerMessage(snap, true)
+	msg, _ := richPlayerMessageState(snap, true, true)
 	raw, _ := json.Marshal(msg)
 	for _, bad := range []string{"Player Rich (teste)", "faixa(s)", `"type":"footer"`} {
 		if strings.Contains(string(raw), bad) {
@@ -229,7 +229,7 @@ func TestRichCoverURLUpgrade(t *testing.T) {
 }
 
 func TestRichPlayerV4Layout(t *testing.T) {
-	msg, markup := richPlayerMessage(richSnap(), true)
+	msg, markup := richPlayerMessageState(richSnap(), true, true)
 	for _, ty := range blockTypes(msg) {
 		if ty == "divider" || ty == "table" {
 			t.Fatalf("main player blocks contain %s: %v", ty, blockTypes(msg))
@@ -267,7 +267,7 @@ func TestRichPlayerQueueOverflow(t *testing.T) {
 			RequestedByName: "Gabriel", DurationEstimate: time.Minute,
 		})
 	}
-	msg, _ := richPlayerMessage(snap, true)
+	msg, _ := richPlayerMessageState(snap, true, true)
 	raw, _ := json.Marshal(msg)
 	s := string(raw)
 	if !strings.Contains(s, "+3 faixas na fila — /fila") {
@@ -932,7 +932,7 @@ func TestRichPlayerShowsIdleLastError(t *testing.T) {
 	snap := richSnap()
 	snap.State = player.StateIdle
 	snap.LastError = "preview exploded"
-	msg, _ := richPlayerMessage(snap, true)
+	msg, _ := richPlayerMessageState(snap, true, true)
 	raw, _ := json.Marshal(msg)
 	if !strings.Contains(string(raw), "⚠️ preview exploded") {
 		t.Fatalf("idle LastError not surfaced in rich player:\n%s", raw)

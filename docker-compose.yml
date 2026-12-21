@@ -10,11 +10,14 @@ services:
     environment:
       MUSIC_CACHE_DIR: /data/cache
       ASSISTANT_SESSION_FILE: /data/session/session.json
+      ACCOUNTS_DIR: /data/accounts
     volumes:
       - music-cache:/data/cache
       - music-session:/data/session
+      - music-accounts:/data/accounts
     restart: unless-stopped
 
 volumes:
   music-cache:
   music-session:
+  music-accounts:

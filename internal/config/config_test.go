@@ -168,9 +168,13 @@ func TestLoadVoiceEngine(t *testing.T) {
 	}
 
 	t.Setenv("VOICE_ENGINE", "ntgcalls")
+	t.Setenv("ASSISTANT_MODE", "dryrun")
+	if _, err := Load(); err == nil {
+		t.Error("ntgcalls + dryrun must error")
+	}
 	t.Setenv("ASSISTANT_MODE", "rtmp")
 	if _, err := Load(); err == nil {
-		t.Error("ntgcalls + rtmp must error")
+		t.Error("removed rtmp assistant mode must error")
 	}
 }
 

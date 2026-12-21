@@ -344,17 +344,6 @@ func (s *Service) setPending(chatID, statusID, commandID int64) {
 	s.pending[chatID] = append(s.pending[chatID], pendingMsgs{statusID: statusID, commandID: commandID})
 }
 
-// clearLastPending removes only the most recent pending entry (used on the
-// /play error path, where that status stays visible as the error message).
-func (s *Service) clearLastPending(chatID int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	list := s.pending[chatID]
-	if len(list) > 0 {
-		s.pending[chatID] = list[:len(list)-1]
-	}
-}
-
 // progressTicker periodically re-renders playing panels so the progress
 // bar/elapsed time advances in near-real-time (signature buckets the
 // position to 3s, so edits happen at most every ~3 seconds per panel).
@@ -777,12 +766,6 @@ func (s *Service) handleCallback(b *gotgbot.Bot, ctx *ext.Context) error {
 		} else {
 			answer("Loop desligado")
 		}
-	case "seekback":
-		s.players.Seek(ref, -30*time.Second)
-		answer("⏪ -30s")
-	case "seekfwd":
-		s.players.Seek(ref, 30*time.Second)
-		answer("⏩ +30s")
 	case "delnotice":
 		if len(fields) < 4 {
 			answer("Botão inválido.")

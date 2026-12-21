@@ -28,7 +28,7 @@ Combinações válidas:
 | `FALLEN_API_URL` | `https://api.onegrab.fun` | não | Base da FallenAPI |
 | `FALLEN_TIMEOUT_MS` | `30000` | não | Timeout das chamadas FallenAPI e do download do CDN |
 | `TYPETUBE_API_KEY` | — | sempre | Chave gratuita via [@TypeTubeBot](https://t.me/TypeTubeBot) — reserva de busca/resolve/download |
-| `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS) ou `rpc` (TCP persistente da TypeTube) |
+| `TYPETUBE_TRANSPORT` | `rest` | não | `rest` (HTTPS), `rpc` ou `neat` (TCP persistente da TypeTube, menor latência) |
 | `TYPETUBE_TIMEOUT_MS` | `30000` | não | Timeout das chamadas TypeTube |
 | `MODE` / `APP_MODE` | `polling` | não | `polling` ou `webhook` (`MODE` tem precedência) |
 | `APP_URL` (alias `WEBHOOK_URL`) | — | no webhook / p/ admin | URL pública HTTPS; webhook em `APP_URL/telegram/webhook`, painel admin em `APP_URL/admin` (também em polling) |
@@ -46,9 +46,11 @@ Combinações válidas:
 | `OWNER_ID` | — | não | ID numérico do dono; libera `/clean` e `/admin`. Vazio = desligado/silencioso |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | `ffmpeg` / `ffprobe` | não | Caminhos das ferramentas; sem env explícito, `third_party/ffmpeg/` tem preferência sobre o `PATH` |
 | `OPUS_BITRATE` | `192k` | não | Bitrate do transcode Opus (WebRTC) quando não há stream-copy |
-| `DOWNLOAD_WORKERS` | `6` | não | Requests Range paralelos no download (chunks de 1 MiB) |
+| `DOWNLOAD_WORKERS` | `6` | não | Requests Range paralelos no download (chunks de 1 MiB); limitado a 1–16 |
+| `NTGCALLS_DEBUG` | — | não | `1`/`true`/`yes` libera o log verboso da lib NTgCalls (padrão: só WARN/ERROR reais) |
+| `NTGCALLS_BITRATE_BPS` | `192000` | não | Bitrate do encoder Opus no motor ntgcalls (16000–510000; inválido volta ao padrão com WARN) |
 
-O `.env.example` é o template — copie para `.env` e preencha. Valores no ambiente do processo têm precedência sobre o `.env`.
+O `.env.example` é o template enxuto — copie para `.env` e preencha só as 8 essenciais (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_APP_ID`/`HASH`, `FALLEN_API_KEY`, `TYPETUBE_API_KEY`, `OWNER_ID`, `APP_URL`, `VOICE_ENGINE`); as demais variáveis ficam comentadas no bloco avançado dele, com os padrões da tabela acima. Valores no ambiente do processo têm precedência sobre o `.env`.
 
 ## 3. Comandos e botões
 

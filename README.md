@@ -91,29 +91,19 @@ No primeiro login do assistente, rode uma vez de forma interativa para digitar t
 
 ## Configuração (`.env`)
 
-| Variável | Padrão | Descrição |
-|---|---|---|
-| `TELEGRAM_BOT_TOKEN` | — | Token do BotFather |
-| `FALLEN_API_KEY` | — | Chave FallenAPI (@FallenApiBot `/apikey`); vazia = Fallen desligada, só TypeTube |
-| `FALLEN_API_URL` | `https://api.onegrab.fun` | Base da FallenAPI |
-| `FALLEN_TIMEOUT_MS` | `30000` | Timeout das chamadas FallenAPI/download |
-| `TYPETUBE_API_KEY` | — | Chave TypeTube (reserva de busca/resolve/download) |
-| `TYPETUBE_TRANSPORT` | `rest` | `rest` (HTTPS) ou `rpc` (TCP, menor latência) |
-| `ASSISTANT_MODE` | auto | `gotd` (VC interativa) ou `dryrun` (sem áudio) |
-| `VOICE_ENGINE` | `gotd` | Quem negocia/transmite a call no modo gotd: `gotd` (pion, Go puro) ou `ntgcalls` (lib nativa, join rápido; exige build com tag, ver abaixo) |
-| `MODE` (alias `APP_MODE`) | `polling` | `polling` (long polling) ou `webhook` (Telegram faz POST no nosso servidor) |
-| `APP_URL` | — | URL pública HTTPS: webhook (`APP_URL/telegram/webhook`) e painel admin (`APP_URL/admin`, também em polling) |
-| `PORT` | `8000` | Porta interna do servidor HTTP webhook/admin (atrás de proxy/túnel para o `APP_URL`) |
-| `TELEGRAM_APP_ID` / `TELEGRAM_APP_HASH` | — | Credenciais do assistente (my.telegram.org) |
-| `TELEGRAM_ASSISTANT_PHONE` | — (pergunta no terminal) | Número da conta assistente (`+55...`) |
-| `ASSISTANT_SESSION_FILE` | `data/session.json` | Sessão MTProto da conta legada (entra no pool sem mover) |
-| `ACCOUNTS_DIR` | `data/accounts` | Pool de contas: metadados + sessão por conta (0700/0600, tratar como senha) |
-| `MUSIC_CACHE_DIR` | `data/cache` | Cache de arquivos baixados |
-| `IDLE_LEAVE_SECONDS` | `60` | Tempo na call após a fila esvaziar antes de sair e liberar a conta; `0` sai na hora, negativo volta ao padrão. Pausado não conta; `/stop` sai na hora |
-| `CACHE_MAX_MB` | `500` | Teto do cache de áudios (MB); passando do teto, apaga as menos tocadas recentemente até ~metade. `0` desliga a limpeza |
-| `OWNER_ID` | — | ID do dono; libera `/clean` e o painel `/admin`. Vazio = desligados/silenciosos |
-| `OPUS_BITRATE` | `192k` | Bitrate da conversão p/ Opus (quando não é stream-copy) |
-| `DOWNLOAD_WORKERS` | `6` | Workers de download paralelo da TypeTube (chunks de 1 MiB) |
+Copie o [`.env.example`](.env.example) para `.env` e preencha só as **8 essenciais** — todo o resto tem padrão no código e fica comentado no bloco avançado do próprio exemplo:
+
+| Variável | Pra que serve |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` | Token do bot (@BotFather) |
+| `TELEGRAM_APP_ID` / `TELEGRAM_APP_HASH` | Credenciais da conta assistente (my.telegram.org) |
+| `FALLEN_API_KEY` | FallenAPI/OneGrab, provedor principal (@FallenApiBot `/apikey`); vazia = desligada |
+| `TYPETUBE_API_KEY` | TypeTube, reserva (@TypeTubeBot) — obrigatória pra subir |
+| `OWNER_ID` | ID do dono; libera `/clean` e o painel `/admin` |
+| `APP_URL` | URL pública HTTPS (webhook + painel admin); sem ela, polling e sem painel |
+| `VOICE_ENGINE` | `gotd` (padrão, Go puro) ou `ntgcalls` (lib nativa, join rápido; ver abaixo) |
+
+Avançadas (modo/porta, timeouts, transporte, diretórios, teto de cache, saída por ociosidade, ffmpeg, workers, NTgCalls) estão comentadas no `.env.example` com os padrões, e a tabela completa fica no [REFERENCE.md](REFERENCE.md#2-variáveis-de-ambiente).
 
 ## Webhook (opcional)
 

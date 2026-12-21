@@ -223,6 +223,11 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	_, cancelAssistant := context.WithCancel(context.Background())
 	defer cancelAssistant()
 
+	botClient, err := gotgbot.NewBot(cfg.TelegramBotToken, nil)
+	if err != nil {
+		return fmt.Errorf("criar bot Telegram: %w", err)
+	}
+
 	var voice player.VoiceSession
 	var voicePool player.VoicePool
 	var pool *accounts.Pool
@@ -249,6 +254,10 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 			LegacySessionFile: cfg.AssistantSession,
 			LegacyPhone:       cfg.AssistantPhone,
 			Logger:            logger,
+			// Lets an assistant account enter a group it is not in
+			// yet via a bot-created invite link (bot must be admin
+			// with can_invite_users; otherwise the group is told).
+			InviteHelper: botpkg.NewInviteHelper(botClient, logger),
 		})
 		if err != nil {
 			return err
@@ -259,11 +268,6 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		// The FallenAPI cdnurl usually points at a Telegram channel
 		// message; any ready assistant account downloads that media.
 		musicSvc.WithTelegramDownloader(pool)
-	}
-
-	botClient, err := gotgbot.NewBot(cfg.TelegramBotToken, nil)
-	if err != nil {
-		return fmt.Errorf("criar bot Telegram: %w", err)
 	}
 
 	var botSvc *botpkg.Service

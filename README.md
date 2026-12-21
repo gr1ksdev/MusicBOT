@@ -55,12 +55,12 @@ Os botões do player (só ícones, callbacks `controls …`) são uma fileira ú
 ## Pré-requisitos
 
 1. **Bot do Telegram** — fale com [@BotFather](https://t.me/BotFather), `/newbot`, guarde o token.
-   - Adicione o bot ao supergrupo. **Promova-o a admin** apenas para ele poder apagar a mensagem de comando/status (o controle da reprodução é de qualquer membro, sem essa permissão).
+   - Adicione o bot ao supergrupo. **Promova-o a admin com a permissão de convidar usuários pelo link**: é assim que ele traz a conta assistente automaticamente pra grupos onde ela ainda não está (link de uso único, válido por 10 min). Sem essa permissão ele avisa no grupo e alguém precisa adicionar a assistente manualmente. Admin também permite apagar a mensagem de comando/status (o controle da reprodução é de qualquer membro).
    - Opcional no BotFather: `/setprivacy` → *Disable* (não é obrigatório para comandos/botões).
 2. **API key da FallenAPI** (principal, opcional mas recomendada) — pelo [@FallenApiBot](https://t.me/FallenApiBot), comando `/apikey`; e **API key da TypeTube** (reserva) — grátis pelo [@TypeTubeBot](https://t.me/TypeTubeBot). Sem a chave da Fallen, o bot usa só a TypeTube.
 3. **Conta assistente dedicada** (não use sua conta principal):
    - crie `api_id`/`api_hash` em [my.telegram.org](https://my.telegram.org);
-   - entre com essa conta no supergrupo de teste (manualmente, pelo app);
+   - ela entra sozinha nos grupos onde o bot é admin com permissão de convidar pelo link (grupo público: entra pelo username); sem isso, adicione-a manualmente pelo app;
    - um admin humano **inicia o voice chat** — o assistente entra nele em seguida.
 4. **ffmpeg com libopus** e **ffprobe** — três opções: (a) o do sistema (`pacman -S ffmpeg` no Arch, `apt install ffmpeg` no Debian); (b) o Docker, cuja imagem já inclui o ffmpeg; (c) **embutido no projeto**: `./scripts/fetch-ffmpeg.sh` baixa um build estático oficial para `third_party/ffmpeg/` (ignorado pelo Git) e o bot passa a usá-lo automaticamente quando `FFMPEG_PATH`/`FFPROBE_PATH` não estão definidos.
 
@@ -225,7 +225,7 @@ Os testes cobrem fila e continuidade RTP (seq/timestamp entre faixas), pausa com
 ## Troubleshooting
 
 - **“no active voice chat”** — inicie o voice chat no grupo (admin) e use `/play` de novo ou `/resume`.
-- **“chat not found in assistant dialogs”** — a conta assistente ainda não entrou no grupo, ou o grupo não está nos diálogos recentes dela.
+- **Assistente fora do grupo** — se o bot for admin com permissão de convidar usuários pelo link, ela entra sozinha no primeiro `/play`. Se não for, o bot avisa no grupo: promova-o a admin com essa permissão (ou adicione a assistente manualmente) e use `/resume`. Grupo com aprovação de novos membros: um admin precisa aprovar o pedido dela.
 - **Botão não responde para um membro** — confira se o clique foi no painel atual (um painel antigo é ignorado; use `/now`) e se o bot não está sem permissão de apagar mensagens, o que só afeta a limpeza de comando/status.
 - **Join falhando na 1ª tentativa** — normal em algumas redes (ICE/STUN): o bot repete até 4 vezes com timeout curto e, uma vez conectado, fica na call até a fila esvaziar + `IDLE_LEAVE_SECONDS`. Se persistir, teste outra rede/VPS ou o motor NTgCalls (`VOICE_ENGINE=ntgcalls`).
 - **Painel com `Too Many Requests`** — o anti-flood respeita o `retry after` do Telegram e atualiza em seguida; cliques em excesso nos botões também podem esbarrar no limite da API.

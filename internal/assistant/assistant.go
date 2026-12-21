@@ -139,6 +139,12 @@ type GotdConfig struct {
 	// session surfaces as needs_login instead of hanging a prompt
 	// nobody can answer.
 	DisableTerminalLogin bool
+	// InviteHelper, when set, lets the session bring itself into a
+	// group it is not a member of yet (bot-created invite link +
+	// MTProto import) and explain in the chat when that is not
+	// possible. Nil keeps the old behavior: join fails with
+	// ErrChatNotFound.
+	InviteHelper InviteHelper
 }
 
 // GotdSession is a player.VoiceSession backed by one MTProto user account.
@@ -154,6 +160,9 @@ type GotdSession struct {
 	sessionFile string
 	ffmpegPath  string
 	ffprobePath string
+
+	inviteHelper InviteHelper
+	testOps      *inviteOps // test seams; nil in production
 
 	readyCh   chan struct{}
 	readyOnce sync.Once
@@ -229,18 +238,19 @@ func NewGotd(cfg GotdConfig, logger *slog.Logger) (*GotdSession, error) {
 		loginIO = newTerminalLoginIO()
 	}
 	return &GotdSession{
-		client:      client,
-		groupCall:   gc,
-		logger:      logger,
-		phone:       normalizePhone(cfg.Phone),
-		loginIO:     loginIO,
-		customIO:    cfg.LoginIO != nil,
-		disableTerm: cfg.DisableTerminalLogin,
-		onLoginStep: cfg.OnLoginStep,
-		sessionFile: cfg.SessionFile,
-		ffmpegPath:  ffmpegPath,
-		ffprobePath: ffprobePath,
-		readyCh:     make(chan struct{}),
+		client:       client,
+		groupCall:    gc,
+		logger:       logger,
+		phone:        normalizePhone(cfg.Phone),
+		loginIO:      loginIO,
+		customIO:     cfg.LoginIO != nil,
+		disableTerm:  cfg.DisableTerminalLogin,
+		onLoginStep:  cfg.OnLoginStep,
+		sessionFile:  cfg.SessionFile,
+		inviteHelper: cfg.InviteHelper,
+		ffmpegPath:   ffmpegPath,
+		ffprobePath:  ffprobePath,
+		readyCh:      make(chan struct{}),
 	}, nil
 }
 
@@ -794,15 +804,6 @@ func (s *GotdSession) resolveChannel(ctx context.Context, ref player.ChatRef) (*
 		return nil, fmt.Errorf("chat id %d is not a supergroup id", ref.ID)
 	}
 	return s.findChannelInDialogs(ctx, rawID)
-}
-
-// resolveGroupCall finds the active InputGroupCall for a chat ref.
-func (s *GotdSession) resolveGroupCall(ctx context.Context, ref player.ChatRef) (*tg.InputGroupCall, error) {
-	ch, err := s.resolveChannel(ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-	return s.fullCall(ctx, ch)
 }
 
 func (s *GotdSession) fullCall(ctx context.Context, ch *tg.Channel) (*tg.InputGroupCall, error) {

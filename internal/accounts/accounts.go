@@ -78,6 +78,10 @@ type Config struct {
 	// LoginTimeout bounds a panel login attempt (code + 2FA).
 	// Default 10 minutes.
 	LoginTimeout time.Duration
+	// InviteHelper is passed to every account session so an
+	// assistant can bring itself into a group it is not a member
+	// of yet (see assistant.InviteHelper). Nil disables it.
+	InviteHelper assistant.InviteHelper
 }
 
 // AccountView is the JSON-safe view of one account for the admin
@@ -423,6 +427,7 @@ func (p *Pool) gotdConfig(meta accountMeta) assistant.GotdConfig {
 		FFmpegPath:           p.cfg.FFmpegPath,
 		FFprobePath:          p.cfg.FFprobePath,
 		DisableTerminalLogin: true,
+		InviteHelper:         p.cfg.InviteHelper,
 	}
 }
 
